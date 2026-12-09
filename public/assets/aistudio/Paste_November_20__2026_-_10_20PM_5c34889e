@@ -1,0 +1,1107 @@
+package com.example.ui.camera
+
+import android.graphics.Bitmap
+import android.os.Environment
+import android.os.StatFs
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.Camera
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class ProParam {
+    ISO,
+    SHUTTER,
+    EV,
+    FOCUS,
+    WB
+}
+
+data class ProCameraCaps(
+    val isoRange: IntRange = 50..3200,
+    val exposureTimeNsRange: ClosedRange<Long> = 125_000L..1_000_000_000L,
+    val minFocusDiopters: Float = 10f,
+    val supportsManualFocus: Boolean = true,
+    val evRange: IntRange = -6..6,
+    val supportedAwbModes: Set<Int> = setOf(
+        CaptureRequest.CONTROL_AWB_MODE_AUTO,
+        CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT,
+        CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT,
+        CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT,
+        CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
+        CaptureRequest.CONTROL_AWB_MODE_SHADE
+    ),
+    val supportsManualSensor: Boolean = true
+)
+
+data class ProModeState(
+    val activeParam: ProParam? = null,
+    val iso: Int? = null,
+    val shutterNs: Long? = null,
+    val kelvin: Int? = null,
+    val isManualFocus: Boolean = false
+) {
+    val hasManualOverrides: Boolean
+        get() = iso != null || shutterNs != null || kelvin != null || isManualFocus
+}
+
+data class ProWbOption(
+    val kelvin: Int,
+    val label: String,
+    val dotColor: Color,
+    val awbMode: Int
+)
+
+private val STANDARD_ISO_STOPS = listOf(
+    50, 64, 80, 100, 125, 160, 200, 250, 320, 400,
+    500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 12800
+)
+
+private val STANDARD_SHUTTER_NS_STOPS = listOf(
+    125_000L,        // 1/8000s
+    250_000L,        // 1/4000s
+    500_000L,        // 1/2000s
+    1_000_000L,      // 1/1000s
+    2_000_000L,      // 1/500s
+    4_000_000L,      // 1/250s
+    8_000_000L,      // 1/125s
+    16_666_667L,     // 1/60s
+    33_333_333L,     // 1/30s
+    66_666_667L,     // 1/15s
+    125_000_000L,    // 1/8s
+    250_000_000L,    // 1/4s
+    500_000_000L,    // 1/2s
+    1_000_000_000L,  // 1s
+    2_000_000_000L,  // 2s
+    4_000_000_000L   // 4s
+)
+
+fun readProCameraCaps(camera: Camera?): ProCameraCaps {
+    if (camera == null) return ProCameraCaps()
+    return try {
+        val c2Info = Camera2CameraInfo.from(camera.cameraInfo)
+        val isoChar = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val isoRange = if (isoChar != null && isoChar.upper > isoChar.lower) {
+            isoChar.lower.coerceAtLeast(25)..isoChar.upper
+        } else {
+            50..3200
+        }
+
+        val expChar = c2Info.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val expRange = if (expChar != null && expChar.upper > expChar.lower) {
+            expChar.lower..expChar.upper.coerceAtMost(8_000_000_000L)
+        } else {
+            125_000L..1_000_000_000L
+        }
+
+        val minFocus = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+        val supportsManualFocus = minFocus == null || minFocus > 0f
+        val effectiveMinFocus = if (minFocus != null && minFocus > 0f) minFocus else 10f
+
+        val evComp = camera.cameraInfo.exposureState.exposureCompensationRange
+        val evRange = if (evComp.lower < evComp.upper) {
+            evComp.lower..evComp.upper
+        } else {
+            -6..6
+        }
+
+        val awbModes = c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
+            ?.toSet()
+            ?: setOf(CaptureRequest.CONTROL_AWB_MODE_AUTO)
+
+        val aeModes = c2Info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+        val caps = c2Info.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        val hasManualSensor =
+            (caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true) ||
+                (aeModes?.contains(CaptureRequest.CONTROL_AE_MODE_OFF) == true)
+
+        ProCameraCaps(
+            isoRange = isoRange,
+            exposureTimeNsRange = expRange,
+            minFocusDiopters = effectiveMinFocus,
+            supportsManualFocus = supportsManualFocus,
+            evRange = evRange,
+            supportedAwbModes = awbModes,
+            supportsManualSensor = hasManualSensor
+        )
+    } catch (_: Exception) {
+        ProCameraCaps()
+    }
+}
+
+fun buildIsoStops(caps: ProCameraCaps): List<Int> {
+    val stops = STANDARD_ISO_STOPS.filter { it in caps.isoRange }.toMutableList()
+    if (stops.isEmpty()) {
+        stops.add(caps.isoRange.first)
+        if (caps.isoRange.last != caps.isoRange.first) stops.add(caps.isoRange.last)
+    }
+    return stops
+}
+
+fun buildShutterStopsNs(caps: ProCameraCaps): List<Long> {
+    val stops = STANDARD_SHUTTER_NS_STOPS.filter { it in caps.exposureTimeNsRange }.toMutableList()
+    if (stops.isEmpty()) {
+        stops.add(caps.exposureTimeNsRange.start)
+        if (caps.exposureTimeNsRange.endInclusive != caps.exposureTimeNsRange.start) {
+            stops.add(caps.exposureTimeNsRange.endInclusive)
+        }
+    }
+    return stops
+}
+
+fun buildWbOptions(caps: ProCameraCaps): List<ProWbOption> {
+    val candidates = listOf(
+        ProWbOption(2800, "2800K", Color(0xFF7CC6FF), CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
+        ProWbOption(3600, "3600K", Color(0xFFAAD8FF), CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT),
+        ProWbOption(4200, "4200K", Color(0xFFD9EEFF), CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT),
+        ProWbOption(5500, "5500K", Color(0xFFFFFFFF), CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
+        ProWbOption(6500, "6500K", Color(0xFFFFDDA1), CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+        ProWbOption(7500, "7500K", Color(0xFFFFB76B), CaptureRequest.CONTROL_AWB_MODE_SHADE)
+    )
+    val supported = candidates.filter { it.awbMode in caps.supportedAwbModes }
+    return if (supported.isNotEmpty()) {
+        supported
+    } else {
+        listOf(
+            ProWbOption(2800, "2800K", Color(0xFF7CC6FF), CaptureRequest.CONTROL_AWB_MODE_AUTO),
+            ProWbOption(5500, "5500K", Color(0xFFFFFFFF), CaptureRequest.CONTROL_AWB_MODE_AUTO),
+            ProWbOption(7500, "7500K", Color(0xFFFFB76B), CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        )
+    }
+}
+
+fun resolveAwbModeForKelvin(kelvin: Int, caps: ProCameraCaps): Int {
+    val options = buildWbOptions(caps)
+    return options.minByOrNull { abs(it.kelvin - kelvin) }?.awbMode
+        ?: CaptureRequest.CONTROL_AWB_MODE_AUTO
+}
+
+fun formatProIso(iso: Int?): String = iso?.toString() ?: "AUTO"
+
+fun formatProShutter(ns: Long?): String {
+    if (ns == null) return "AUTO"
+    val seconds = ns / 1_000_000_000.0
+    return if (seconds >= 0.99) {
+        if (seconds % 1.0 < 0.05) "${seconds.roundToInt()}\"" else String.format(java.util.Locale.US, "%.1f\"", seconds)
+    } else if (seconds >= 0.3) {
+        String.format(java.util.Locale.US, "%.1f\"", seconds)
+    } else {
+        val denom = (1.0 / seconds).roundToInt().coerceAtLeast(1)
+        "1/$denom"
+    }
+}
+
+fun formatProEv(evIndex: Float): String {
+    val i = evIndex.roundToInt()
+    return when {
+        i > 0 -> "+$i"
+        i < 0 -> "$i"
+        else -> "0"
+    }
+}
+
+fun formatProFocus(manualFocusDistance: Float, isManual: Boolean): String {
+    if (!isManual) return "AF"
+    return when {
+        manualFocusDistance <= 0.15f -> "0.1m"
+        manualFocusDistance <= 0.35f -> "0.3m"
+        manualFocusDistance <= 0.55f -> "0.8m"
+        manualFocusDistance <= 0.78f -> "2.5m"
+        manualFocusDistance <= 0.92f -> "6.0m"
+        else -> "∞"
+    }
+}
+
+fun formatProWb(kelvin: Int?): String = if (kelvin == null) "AUTO" else "${kelvin}K"
+
+fun applyProCamera2Options(
+    builder: CaptureRequestOptions.Builder,
+    isProMode: Boolean,
+    proState: ProModeState,
+    caps: ProCameraCaps,
+    manualFocusDistance: Float,
+    isManualFocus: Boolean
+) {
+    // Focus
+    if (isManualFocus) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AF_MODE,
+            CaptureRequest.CONTROL_AF_MODE_OFF
+        )
+        val maxDiopters = if (isProMode) caps.minFocusDiopters.coerceAtLeast(1f) else 10f
+        val lensDistance = (1f - manualFocusDistance.coerceIn(0f, 1f)) * maxDiopters
+        builder.setCaptureRequestOption(
+            CaptureRequest.LENS_FOCUS_DISTANCE,
+            lensDistance
+        )
+    }
+
+    // Manual ISO / Shutter (only in PRO mode)
+    if (isProMode && (proState.iso != null || proState.shutterNs != null)) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CaptureRequest.CONTROL_AE_MODE_OFF
+        )
+        val isoVal = (proState.iso ?: 200).coerceIn(caps.isoRange.first, caps.isoRange.last)
+        val shutterVal = (proState.shutterNs ?: 16_666_667L)
+            .coerceIn(caps.exposureTimeNsRange.start, caps.exposureTimeNsRange.endInclusive)
+        builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+        builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, shutterVal)
+    } else {
+        builder.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CaptureRequest.CONTROL_AE_MODE_ON
+        )
+    }
+
+    // White Balance
+    val awbMode = if (isProMode && proState.kelvin != null) {
+        resolveAwbModeForKelvin(proState.kelvin, caps)
+    } else {
+        CaptureRequest.CONTROL_AWB_MODE_AUTO
+    }
+    builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, awbMode)
+}
+
+@Composable
+fun ProModeControlPanel(
+    proState: ProModeState,
+    caps: ProCameraCaps,
+    exposureIndex: Float,
+    manualFocusDistance: Float,
+    isFocusPeakingEnabled: Boolean,
+    accentColor: Color,
+    visualStyleEffect: String,
+    trans: (String, String, String, String, String, String) -> String,
+    onProStateChange: (ProModeState) -> Unit,
+    onExposureChange: (Float) -> Unit,
+    onManualFocusDistanceChange: (Float) -> Unit,
+    onToggleFocusPeaking: () -> Unit,
+    onResetAll: () -> Unit,
+    modifier: Modifier = Modifier,
+    lensLabel: String = "",
+    formatLabel: String = "JPEG",
+    grabFrame: () -> Bitmap? = { null }
+) {
+    val haptic = LocalHapticFeedback.current
+    val isoStops = remember(caps.isoRange) { buildIsoStops(caps) }
+    val shutterStops = remember(caps.exposureTimeNsRange) { buildShutterStopsNs(caps) }
+    val wbOptions = remember(caps.supportedAwbModes) { buildWbOptions(caps) }
+
+    val isManualExposure = proState.iso != null || proState.shutterNs != null
+    val evText = if (isManualExposure) "MAN" else formatProEv(exposureIndex)
+    val storageText = remember {
+        runCatching {
+            val st = StatFs(Environment.getDataDirectory().path)
+            "%.0f GB".format(st.availableBytes / 1e9)
+        }.getOrDefault("--")
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(ProNavy)
+            .drawBehind {
+                // filo sottile in alto, come i pannelli delle cinecamere
+                drawLine(ProLine, Offset(0f, 0f), Offset(size.width, 0f), strokeWidth = 1.dp.toPx())
+            }
+            .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // 1) Scopes: istogramma RGB | indicatore esposizione | waveform
+        ProScopesRow(grabFrame = grabFrame, isManual = isManualExposure, evText = evText, accent = accentColor)
+
+        // 2) Riga parametri (etichetta piccola grigia + valore bianco, tacca blu se manuale)
+        ProParamStrip(
+            proState = proState,
+            exposureIndex = exposureIndex,
+            manualFocusDistance = manualFocusDistance,
+            lensLabel = lensLabel,
+            accentColor = accentColor,
+            trans = trans,
+            onParam = { param ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                val next = if (proState.activeParam == param) null else param
+                onProStateChange(proState.copy(activeParam = next))
+            }
+        )
+
+        // Collapsible active parameter slider/ruler card
+        AnimatedVisibility(
+            visible = proState.activeParam != null,
+            enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut()
+        ) {
+            val active = proState.activeParam ?: ProParam.ISO
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = ProCard,
+                border = BorderStroke(1.dp, ProLine),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Header row: parameter name, current value, AUTO button (+ PEAK in MF)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        val (title, valueText, isAuto) = when (active) {
+                            ProParam.ISO -> Triple(
+                                "ISO",
+                                formatProIso(proState.iso),
+                                proState.iso == null
+                            )
+                            ProParam.SHUTTER -> Triple(
+                                trans("SHUTTER", "OTTURATORE", "OBTURATEUR", "VERSCHLUSS", "OBTURADOR", "ВЫДЕРЖКА"),
+                                formatProShutter(proState.shutterNs),
+                                proState.shutterNs == null
+                            )
+                            ProParam.EV -> Triple(
+                                "EV",
+                                if (proState.iso != null || proState.shutterNs != null) "MANUAL" else formatProEv(exposureIndex),
+                                exposureIndex.roundToInt() == 0 && proState.iso == null && proState.shutterNs == null
+                            )
+                            ProParam.FOCUS -> Triple(
+                                trans("FOCUS", "MESSA A FUOCO", "MISE AU POINT", "FOKUS", "ENFOQUE", "ФОКУС"),
+                                formatProFocus(manualFocusDistance, proState.isManualFocus),
+                                !proState.isManualFocus
+                            )
+                            ProParam.WB -> Triple(
+                                trans("WHITE BALANCE", "BIL. BIANCO", "BAL. BLANCS", "WEISSABGLEICH", "BAL. BLANCOS", "БАЛАНС БЕЛОГО"),
+                                formatProWb(proState.kelvin),
+                                proState.kelvin == null
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = title,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
+                            )
+                            Text(
+                                text = valueText,
+                                color = if (isAuto) Color.White else accentColor,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (active == ProParam.FOCUS) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isFocusPeakingEnabled) Color(0xFF00FF66) else Color.White.copy(alpha = 0.12f),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onToggleFocusPeaking()
+                                        }
+                                ) {
+                                    Text(
+                                        text = "PEAK",
+                                        color = if (isFocusPeakingEnabled) Color.Black else Color.White,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isAuto) accentColor else Color.White.copy(alpha = 0.12f),
+                                modifier = Modifier
+                                    .testTag("pro_param_auto_button")
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        when (active) {
+                                            ProParam.ISO -> onProStateChange(proState.copy(iso = null))
+                                            ProParam.SHUTTER -> onProStateChange(proState.copy(shutterNs = null))
+                                            ProParam.EV -> {
+                                                onProStateChange(proState.copy(iso = null, shutterNs = null))
+                                                onExposureChange(0f)
+                                            }
+                                            ProParam.FOCUS -> onProStateChange(proState.copy(isManualFocus = false))
+                                            ProParam.WB -> onProStateChange(proState.copy(kelvin = null))
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = if (active == ProParam.FOCUS) "AF" else "AUTO",
+                                    color = if (isAuto) Color.Black else Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Active control body
+                    when (active) {
+                        ProParam.ISO -> {
+                            val currentIdx = proState.iso?.let { v ->
+                                isoStops.indices.minByOrNull { abs(isoStops[it] - v) }
+                            } ?: (isoStops.indexOfFirst { it >= 200 }.takeIf { it >= 0 } ?: 0)
+
+                            ProDiscreteRuler(
+                                items = isoStops.map { it.toString() },
+                                selectedIndex = currentIdx,
+                                isAuto = proState.iso == null,
+                                accentColor = accentColor,
+                                onSelectIndex = { idx ->
+                                    val chosen = isoStops[idx]
+                                    onProStateChange(proState.copy(iso = chosen))
+                                }
+                            )
+                        }
+
+                        ProParam.SHUTTER -> {
+                            val currentIdx = proState.shutterNs?.let { v ->
+                                shutterStops.indices.minByOrNull { abs(shutterStops[it] - v) }
+                            } ?: (shutterStops.indexOfFirst { it >= 16_000_000L }.takeIf { it >= 0 } ?: (shutterStops.size / 2))
+
+                            ProDiscreteRuler(
+                                items = shutterStops.map { formatProShutter(it) },
+                                selectedIndex = currentIdx,
+                                isAuto = proState.shutterNs == null,
+                                accentColor = accentColor,
+                                onSelectIndex = { idx ->
+                                    val chosen = shutterStops[idx]
+                                    onProStateChange(proState.copy(shutterNs = chosen))
+                                }
+                            )
+                        }
+
+                        ProParam.EV -> {
+                            val evList = remember(caps.evRange) { (caps.evRange.first..caps.evRange.last).toList() }
+                            val currentIdx = evList.indices.minByOrNull { abs(evList[it] - exposureIndex.roundToInt()) } ?: (evList.size / 2)
+
+                            ProDiscreteRuler(
+                                items = evList.map { if (it > 0) "+$it" else "$it" },
+                                selectedIndex = currentIdx,
+                                isAuto = exposureIndex.roundToInt() == 0 && proState.iso == null && proState.shutterNs == null,
+                                accentColor = accentColor,
+                                onSelectIndex = { idx ->
+                                    if (proState.iso != null || proState.shutterNs != null) {
+                                        onProStateChange(proState.copy(iso = null, shutterNs = null))
+                                    }
+                                    onExposureChange(evList[idx].toFloat())
+                                }
+                            )
+                        }
+
+                        ProParam.FOCUS -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Slider(
+                                    value = manualFocusDistance.coerceIn(0f, 1f),
+                                    onValueChange = { v ->
+                                        if (!proState.isManualFocus) {
+                                            onProStateChange(proState.copy(isManualFocus = true))
+                                        }
+                                        onManualFocusDistanceChange(v)
+                                    },
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = accentColor,
+                                        activeTrackColor = accentColor,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.2f)
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("0.1m", color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp)
+                                    Text("0.8m", color = Color.White.copy(alpha = 0.6f), fontSize = 10.sp)
+                                    Text("∞", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        ProParam.WB -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                wbOptions.forEach { opt ->
+                                    val selected = proState.kelvin == opt.kelvin
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = if (selected) accentColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) accentColor else Color.White.copy(alpha = 0.16f)
+                                        ),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onProStateChange(proState.copy(kelvin = opt.kelvin))
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .background(opt.dotColor, CircleShape)
+                                            )
+                                            Text(
+                                                text = opt.label,
+                                                color = if (selected) accentColor else Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+
+        // 4) Strumenti: PEAK / RESET a sinistra, formato e spazio libero a destra
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ProToolChip(
+                text = "PEAK",
+                active = isFocusPeakingEnabled,
+                accent = accentColor,
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleFocusPeaking()
+                }
+            )
+            if (proState.hasManualOverrides || exposureIndex.roundToInt() != 0) {
+                ProToolChip(
+                    text = "RESET",
+                    active = false,
+                    accent = accentColor,
+                    modifier = Modifier.testTag("pro_auto_reset_button"),
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onResetAll()
+                    }
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            ProInfoChip(text = formatLabel)
+            ProInfoChip(text = storageText)
+        }
+    }
+}
+
+@Composable
+private fun ProParamPill(
+    label: String,
+    value: String,
+    isSelected: Boolean,
+    isOverridden: Boolean,
+    accentColor: Color,
+    testTag: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bgColor = when {
+        isSelected -> accentColor.copy(alpha = 0.24f)
+        isOverridden -> Color.White.copy(alpha = 0.12f)
+        else -> Color.Transparent
+    }
+    val borderColor = when {
+        isSelected -> accentColor
+        isOverridden -> accentColor.copy(alpha = 0.45f)
+        else -> Color.Transparent
+    }
+
+    Column(
+        modifier = modifier
+            .height(48.dp)
+            .testTag(testTag)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = label,
+            color = if (isSelected || isOverridden) accentColor else Color.White.copy(alpha = 0.68f),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        Text(
+            text = value,
+            color = if (isOverridden) accentColor else Color.White,
+            fontSize = 11.sp,
+            fontWeight = if (isOverridden || isSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Clip
+        )
+    }
+}
+
+@Composable
+private fun ProDiscreteRuler(
+    items: List<String>,
+    selectedIndex: Int,
+    isAuto: Boolean,
+    accentColor: Color,
+    onSelectIndex: (Int) -> Unit
+) {
+    if (items.isEmpty()) return
+    val haptic = LocalHapticFeedback.current
+    val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
+    var lastHapticIdx by remember { mutableIntStateOf(safeIndex) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .pointerInput(items.size) {
+                    detectTapGestures { offset ->
+                        val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val idx = (frac * items.lastIndex).roundToInt().coerceIn(0, items.lastIndex)
+                        if (idx != lastHapticIdx) {
+                            lastHapticIdx = idx
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        onSelectIndex(idx)
+                    }
+                }
+                .pointerInput(items.size) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        val frac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val idx = (frac * items.lastIndex).roundToInt().coerceIn(0, items.lastIndex)
+                        if (idx != lastHapticIdx) {
+                            lastHapticIdx = idx
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        onSelectIndex(idx)
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxWidth().height(34.dp)) {
+                val count = items.size
+                val padX = 12.dp.toPx()
+                val usableW = (size.width - padX * 2f).coerceAtLeast(1f)
+                val centerY = size.height * 0.55f
+
+                // Baseline
+                drawLine(
+                    color = Color.White.copy(alpha = 0.16f),
+                    start = Offset(padX, centerY),
+                    end = Offset(padX + usableW, centerY),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+
+                for (i in 0 until count) {
+                    val f = if (count == 1) 0.5f else i.toFloat() / (count - 1).toFloat()
+                    val x = padX + f * usableW
+                    val isSelected = !isAuto && i == safeIndex
+                    val isMajor = i % 3 == 0 || i == 0 || i == count - 1
+                    val tickH = when {
+                        isSelected -> 16.dp.toPx()
+                        isMajor -> 10.dp.toPx()
+                        else -> 6.dp.toPx()
+                    }
+                    drawLine(
+                        color = if (isSelected) accentColor else Color.White.copy(alpha = if (isMajor) 0.55f else 0.30f),
+                        start = Offset(x, centerY - tickH / 2f),
+                        end = Offset(x, centerY + tickH / 2f),
+                        strokeWidth = if (isSelected) 3.dp.toPx() else 1.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+
+                // Active thumb circle
+                val activeF = if (count == 1) 0.5f else safeIndex.toFloat() / (count - 1).toFloat()
+                val thumbX = padX + activeF * usableW
+                drawCircle(
+                    color = if (isAuto) Color.White.copy(alpha = 0.7f) else accentColor,
+                    radius = 6.dp.toPx(),
+                    center = Offset(thumbX, centerY)
+                )
+            }
+        }
+
+        // Endpoint & center labels
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(items.first(), color = Color.White.copy(alpha = 0.55f), fontSize = 10.sp)
+            if (items.size >= 3) {
+                Text(items[items.size / 2], color = Color.White.copy(alpha = 0.55f), fontSize = 10.sp)
+            }
+            Text(items.last(), color = Color.White.copy(alpha = 0.55f), fontSize = 10.sp)
+        }
+    }
+}
+
+
+// ───────────────────────── Stile "camera professionale" ─────────────────────────
+val ProNavy = Color(0xFF060A14)
+val ProDeckColor = ProNavy
+private val ProCard = Color(0xFF0C1322)
+private val ProLine = Color(0xFF1B2640)
+private val ProLabel = Color(0xFF7B88A6)
+
+private const val SCOPE_BINS = 64
+private const val WAVE_COLS = 48
+private const val WAVE_ROWS = 24
+
+private class ProScopeData(val hist: Array<FloatArray>, val wave: FloatArray)
+
+/** Frame della preview gia' ridotto dalla GPU. Chiamare dal main thread; il chiamante ricicla il Bitmap. */
+fun proGrabPreviewFrame(pv: androidx.camera.view.PreviewView, maxSide: Int): Bitmap? {
+    val tv = (0 until pv.childCount).map { pv.getChildAt(it) }
+        .firstOrNull { it is android.view.TextureView } as? android.view.TextureView
+        ?: return null
+    if (!tv.isAvailable || tv.width <= 0 || tv.height <= 0) return null
+    val sc = (maxSide.toFloat() / maxOf(tv.width, tv.height)).coerceAtMost(1f)
+    val w = (tv.width * sc).roundToInt().coerceAtLeast(16)
+    val h = (tv.height * sc).roundToInt().coerceAtLeast(16)
+    return try { tv.getBitmap(w, h) } catch (_: Throwable) { null }
+}
+
+private fun computeScopes(bmp: Bitmap): ProScopeData {
+    val w = bmp.width
+    val h = bmp.height
+    val px = IntArray(w * h)
+    bmp.getPixels(px, 0, w, 0, 0, w, h)
+    val hist = Array(4) { FloatArray(SCOPE_BINS) }
+    val wave = FloatArray(WAVE_COLS * WAVE_ROWS)
+    for (y in 0 until h) {
+        val row = y * w
+        for (x in 0 until w) {
+            val p = px[row + x]
+            val r = (p shr 16) and 255
+            val g = (p shr 8) and 255
+            val b = p and 255
+            val l = (r * 299 + g * 587 + b * 114) / 1000
+            hist[0][r shr 2]++; hist[1][g shr 2]++; hist[2][b shr 2]++; hist[3][l shr 2]++
+            val c = x * WAVE_COLS / w
+            val rr = ((255 - l) * WAVE_ROWS / 256).coerceIn(0, WAVE_ROWS - 1)
+            wave[rr * WAVE_COLS + c]++
+        }
+    }
+    // normalizzazione (si ignorano i bin estremi: i clipping sparerebbero la scala)
+    var hMax = 1f
+    for (c in 0..3) for (i in 1 until SCOPE_BINS - 1) if (hist[c][i] > hMax) hMax = hist[c][i]
+    for (c in 0..3) for (i in 0 until SCOPE_BINS) hist[c][i] = kotlin.math.sqrt((hist[c][i] / hMax).coerceAtMost(1f))
+    var wMax = 1f
+    for (v in wave) if (v > wMax) wMax = v
+    for (i in wave.indices) wave[i] = kotlin.math.sqrt(wave[i] / wMax)
+    return ProScopeData(hist, wave)
+}
+
+@Composable
+private fun ProScopesRow(grabFrame: () -> Bitmap?, isManual: Boolean, evText: String, accent: Color) {
+    var data by remember { mutableStateOf<ProScopeData?>(null) }
+    val grab by rememberUpdatedState(grabFrame)
+    LaunchedEffect(Unit) {
+        while (true) {
+            val bmp = try { grab() } catch (_: Throwable) { null }   // main thread
+            if (bmp != null) {
+                data = try {
+                    withContext(Dispatchers.Default) { try { computeScopes(bmp) } finally { bmp.recycle() } }
+                } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+                    throw e
+                } catch (_: Throwable) { null }
+            }
+            delay(300)
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().height(66.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ProScopeCard("Rec.709", Modifier.weight(1f).fillMaxHeight()) { ProHistogram(data) }
+        ProExposureRing(isManual = isManual, evText = evText, accent = accent)
+        ProScopeCard("Waveform", Modifier.weight(1f).fillMaxHeight()) { ProWaveform(data) }
+    }
+}
+
+@Composable
+private fun ProScopeCard(title: String, modifier: Modifier, content: @Composable () -> Unit) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(ProCard)
+            .border(1.dp, ProLine, RoundedCornerShape(8.dp))
+    ) {
+        Box(Modifier.fillMaxSize().padding(start = 4.dp, end = 4.dp, top = 13.dp, bottom = 4.dp)) { content() }
+        Text(
+            text = title,
+            color = ProLabel,
+            fontSize = 8.sp,
+            letterSpacing = 0.6.sp,
+            modifier = Modifier.padding(start = 7.dp, top = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun ProHistogram(data: ProScopeData?) {
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        for (i in 1..3) drawLine(ProLine, Offset(w * i / 4f, 0f), Offset(w * i / 4f, h), 1f)
+        val d = data ?: return@Canvas
+        val bw = w / SCOPE_BINS
+        val colors = listOf(Color(0xFFFF4D4D), Color(0xFF3DDC84), Color(0xFF4D8DFF), Color.White)
+        for (c in 0..3) {
+            val a = if (c == 3) 0.85f else 0.5f
+            for (i in 0 until SCOPE_BINS) {
+                val v = d.hist[c][i]
+                if (v <= 0.01f) continue
+                val x = i * bw + bw / 2f
+                drawLine(colors[c].copy(alpha = a), Offset(x, h), Offset(x, h - v * h), strokeWidth = if (c == 3) bw * 0.55f else bw * 0.95f)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProWaveform(data: ProScopeData?) {
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        for (i in 1..3) drawLine(ProLine, Offset(0f, h * i / 4f), Offset(w, h * i / 4f), 1f)
+        val d = data ?: return@Canvas
+        val cw = w / WAVE_COLS
+        val ch = h / WAVE_ROWS
+        val green = Color(0xFF47E08A)
+        for (r in 0 until WAVE_ROWS) for (c in 0 until WAVE_COLS) {
+            val v = d.wave[r * WAVE_COLS + c]
+            if (v < 0.06f) continue
+            drawRect(green.copy(alpha = (v * 0.95f).coerceAtMost(1f)), Offset(c * cw, r * ch), Size(cw + 0.5f, ch + 0.5f))
+        }
+    }
+}
+
+@Composable
+private fun ProExposureRing(isManual: Boolean, evText: String, accent: Color) {
+    Box(modifier = Modifier.size(58.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val sw = 2.dp.toPx()
+            drawCircle(ProCard, radius = size.minDimension / 2f)
+            drawCircle(
+                color = if (isManual) accent else Color.White.copy(alpha = 0.38f),
+                radius = size.minDimension / 2f - sw,
+                style = Stroke(sw)
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = if (isManual) "M" else "A",
+                color = if (isManual) accent else Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text(text = evText, color = ProLabel, fontSize = 9.sp, maxLines = 1)
+        }
+    }
+}
+
+private class ProCell(val label: String, val value: String, val param: ProParam?, val overridden: Boolean)
+
+@Composable
+private fun ProParamStrip(
+    proState: ProModeState,
+    exposureIndex: Float,
+    manualFocusDistance: Float,
+    lensLabel: String,
+    accentColor: Color,
+    trans: (String, String, String, String, String, String) -> String,
+    onParam: (ProParam) -> Unit
+) {
+    val manual = proState.iso != null || proState.shutterNs != null
+    val cells = listOf(
+        ProCell(trans("LENS", "OBIETT.", "OBJECTIF", "OBJEKTIV", "OBJETIVO", "ОБЪЕКТИВ"), lensLabel.ifBlank { "—" }, null, false),
+        ProCell(trans("SHUTTER", "OTTURAT.", "OBTURAT.", "VERSCHL.", "OBTUR.", "ВЫДЕРЖКА"), formatProShutter(proState.shutterNs), ProParam.SHUTTER, proState.shutterNs != null),
+        ProCell("ISO", formatProIso(proState.iso), ProParam.ISO, proState.iso != null),
+        ProCell("WB", formatProWb(proState.kelvin), ProParam.WB, proState.kelvin != null),
+        ProCell(trans("FOCUS", "FUOCO", "M.A.P.", "FOKUS", "ENFOQUE", "ФОКУС"), formatProFocus(manualFocusDistance, proState.isManualFocus), ProParam.FOCUS, proState.isManualFocus),
+        ProCell("EV", if (manual) "MAN" else formatProEv(exposureIndex), ProParam.EV, !manual && exposureIndex.roundToInt() != 0)
+    )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        cells.forEach { c ->
+            val selected = c.param != null && proState.activeParam == c.param
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(6.dp))
+                    .then(if (c.param != null) Modifier.clickable { onParam(c.param) } else Modifier)
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(c.label, color = ProLabel, fontSize = 9.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.5.sp, maxLines = 1)
+                    if (c.overridden) {
+                        Box(Modifier.padding(start = 3.dp).size(6.dp).background(accentColor, RoundedCornerShape(1.5.dp)))
+                    }
+                }
+                Text(
+                    text = c.value,
+                    color = if (selected) accentColor else Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Box(
+                    Modifier.padding(top = 3.dp).height(2.dp).width(20.dp)
+                        .background(if (selected) accentColor else Color.Transparent, RoundedCornerShape(1.dp))
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProToolChip(
+    text: String,
+    active: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(if (active) accent.copy(alpha = 0.22f) else ProCard)
+            .border(1.dp, if (active) accent else ProLine, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = if (active) accent else Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
+    }
+}
+
+@Composable
+private fun ProInfoChip(text: String) {
+    val shape = RoundedCornerShape(6.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(ProCard)
+            .border(1.dp, ProLine, shape)
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = ProLabel, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}

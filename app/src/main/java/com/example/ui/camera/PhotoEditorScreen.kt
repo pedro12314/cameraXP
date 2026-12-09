@@ -1,0 +1,572 @@
+package com.example.ui.camera
+
+/*
+ * PhotoEditorScreen.kt - editor foto a schermo intero, aperto dal viewer della galleria (pulsante "Modifica").
+ * Schede: AI | Luce | Colore | Dettagli | Filtri | Ritaglio.
+ * Salva SEMPRE una copia (EDIT_...) in Pictures/CAMERA_XP: l'originale non viene toccato.
+ */
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import com.example.ui.motion.BouncyIconButton
+import com.example.ui.motion.bounceClick
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+private const val EXPORT_MAX_SIDE = 4096   // lato lungo massimo della copia salvata
+private const val PREVIEW_SIDE = 1280      // lato lungo dell'anteprima live
+
+private fun Trans6.tr(en: String, itText: String): String = this(en, itText, en, en, en, en)
+
+private fun scaleLong(b: Bitmap, side: Int): Bitmap {
+    val m = max(b.width, b.height)
+    if (m <= side) return b
+    val s = side.toFloat() / m
+    return Bitmap.createScaledBitmap(b, max(1, (b.width * s).roundToInt()), max(1, (b.height * s).roundToInt()), true)
+}
+
+internal val LocalEditCloseRequestHost = compositionLocalOf<MutableState<(() -> Boolean)?>> {
+    mutableStateOf(null)
+}
+
+internal val LocalEditDrawerVisible = compositionLocalOf { true }
+
+@Composable
+fun PhotoEditorScreen(
+    media: AppMedia,
+    accentColor: Color,
+    trans: Trans6,
+    onClose: () -> Unit,
+    onSaved: (Uri) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // sorgenti: 0 originale, 1 Migliora AI locale, 2 Gemini (anteprime) + originale a piena risoluzione
+    var full by remember { mutableStateOf<Bitmap?>(null) }
+    val previews = remember { mutableStateListOf<Bitmap?>(null, null, null) }
+    var geminiFull by remember { mutableStateOf<Bitmap?>(null) }
+
+    var st by remember { mutableStateOf(EditState()) }
+    var committed by remember { mutableStateOf(EditState()) }
+    val undo = remember { mutableStateListOf<EditState>() }
+    val redo = remember { mutableStateListOf<EditState>() }
+    fun commit() { if (st != committed) { undo.add(committed); redo.clear(); committed = st } }
+    fun apply(n: EditState) { st = n; commit() }
+
+    var tab by remember { mutableIntStateOf(0) }
+    var shown by remember { mutableStateOf<Bitmap?>(null) }
+    var comparing by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    var confirmExit by remember { mutableStateOf(false) }
+    val dirty = st != EditState()
+
+    LaunchedEffect(media.uri) {
+        val f = GalleryThumbs.loadFull(context, media.uri, EXPORT_MAX_SIDE)
+        if (f == null) { Toast.makeText(context, trans.tr("Cannot open photo", "Impossibile aprire la foto"), Toast.LENGTH_SHORT).show(); onClose(); return@LaunchedEffect }
+        full = f
+        previews[0] = withContext(Dispatchers.Default) { scaleLong(f, PREVIEW_SIDE) }
+    }
+
+    // anteprima live: si rifa' ad ogni modifica, la precedente viene annullata
+    LaunchedEffect(st, previews[0], previews[1], previews[2]) {
+        val src = previews[st.source] ?: previews[0] ?: return@LaunchedEffect
+        delay(16)
+        shown = PhotoEditEngine.render(src, st)
+    }
+
+    val drawerVisible = LocalEditDrawerVisible.current
+    val closeRequestHost = LocalEditCloseRequestHost.current
+    val currentDirty by rememberUpdatedState(dirty)
+    val currentOnClose by rememberUpdatedState(onClose)
+    DisposableEffect(closeRequestHost) {
+        closeRequestHost.value = {
+            if (currentDirty) {
+                confirmExit = true
+                false
+            } else {
+                currentOnClose()
+                true
+            }
+        }
+        onDispose { closeRequestHost.value = null }
+    }
+
+    BackHandler(enabled = drawerVisible && !confirmExit) {
+        if (dirty) confirmExit = true else onClose()
+    }
+
+    fun toastErr(e: Throwable) {
+        val msg = when {
+            e is java.net.UnknownHostException ||
+                e is java.net.ConnectException ||
+                e is java.net.NoRouteToHostException ||
+                e is java.net.SocketTimeoutException ||
+                e is javax.net.ssl.SSLException ||
+                e is java.io.IOException ->
+                trans.tr(
+                    "No internet connection. Check your network and try again.",
+                    "Connessione internet assente. Controlla la rete e riprova."
+                )
+            e.message?.contains("API key", ignoreCase = true) == true ||
+                e.message?.contains("HTTP 401") == true ||
+                e.message?.contains("HTTP 403") == true ->
+                trans.tr(
+                    "Gemini is not configured or unauthorized.",
+                    "Servizio Gemini non configurato o non autorizzato."
+                )
+            e.message?.contains("HTTP 429") == true ->
+                trans.tr(
+                    "Too many requests. Please wait a moment.",
+                    "Troppe richieste. Riprova tra qualche istante."
+                )
+            else -> trans.tr("AI not available", "AI non disponibile") +
+                (e.message?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+    }
+
+    val foldState = rememberFoldState()
+    val density = LocalDensity.current
+
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+        val adaptiveSpec = remember(maxWidth, maxHeight, foldState, density) {
+            computeAdaptiveLayoutSpec(maxWidth, maxHeight, density, foldState)
+        }
+        val topBarContent: @Composable () -> Unit = {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                EdIcon(Icons.Default.Close, accentColor) { if (dirty) confirmExit = true else onClose() }
+                Spacer(Modifier.weight(1f))
+                EdIcon(Icons.Default.Undo, accentColor, enabled = undo.isNotEmpty()) {
+                    redo.add(st); val p = undo.removeAt(undo.lastIndex); st = p; committed = p
+                }
+                EdIcon(Icons.Default.Redo, accentColor, enabled = redo.isNotEmpty()) {
+                    undo.add(st); val n = redo.removeAt(redo.lastIndex); st = n; committed = n
+                }
+                // tieni premuto = vedi l'originale
+                Box(
+                    Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(0.1f))
+                        .pointerInput(Unit) { detectTapGestures(onPress = { comparing = true; tryAwaitRelease(); comparing = false }) },
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Default.Compare, null, tint = if (comparing) accentColor else Color.White) }
+                Spacer(Modifier.width(4.dp))
+                val saveEnabled = dirty && !saving && full != null
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(if (saveEnabled) accentColor else Color.White.copy(0.12f))
+                        .bounceClick(enabled = saveEnabled) {
+                            val f = full ?: return@bounceClick
+                            scope.launch {
+                                saving = true
+                                try {
+                                    val src = when (st.source) {
+                                        1 -> withContext(Dispatchers.Default) { PhotoPostProcessor.process(f, PostProcessOptions()) }
+                                        2 -> geminiFull ?: f
+                                        else -> f
+                                    }
+                                    val out = PhotoEditEngine.render(src, st)
+                                    val uri = saveBitmapToGallery(context, out, "EDIT_")
+                                    if (uri != null) {
+                                        Toast.makeText(context, trans.tr("Saved a copy", "Copia salvata"), Toast.LENGTH_SHORT).show()
+                                        onSaved(uri)
+                                    } else Toast.makeText(context, trans.tr("Save failed", "Salvataggio non riuscito"), Toast.LENGTH_SHORT).show()
+                                } catch (e: Throwable) {
+                                    Toast.makeText(context, trans.tr("Save failed", "Salvataggio non riuscito"), Toast.LENGTH_SHORT).show()
+                                }
+                                saving = false
+                            }
+                        }
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        trans.tr("Save", "Salva"),
+                        fontWeight = FontWeight.Bold,
+                        color = if (saveEnabled) Color.Black else Color.White.copy(0.38f)
+                    )
+                }
+            }
+        }
+
+        val photoPreviewContent: @Composable (Modifier) -> Unit = { previewMod ->
+            Box(previewMod, contentAlignment = Alignment.Center) {
+                val bmp = if (comparing) previews[0] else (shown ?: previews[0])
+                if (bmp != null) Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp))
+                else CircularProgressIndicator(color = accentColor)
+                if (comparing) Text(
+                    trans.tr("Original", "Originale"),
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).background(Color.Black.copy(0.6f), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        val toolPanelContent: @Composable (Modifier) -> Unit = { panelMod ->
+            Column(panelMod.verticalScroll(rememberScrollState()).padding(top = 6.dp)) {
+                when (tab) {
+                    0 -> AiPanel(st, busy, accentColor, trans,
+                        onAuto = {
+                            val base = previews[0] ?: return@AiPanel
+                            scope.launch {
+                                val a = withContext(Dispatchers.Default) { PhotoEditEngine.autoAdjust(base) }
+                                apply(st.copy(exposure = a.exposure, contrast = a.contrast, shadows = a.shadows, highlights = a.highlights,
+                                    warmth = a.warmth, tint = a.tint, vibrance = a.vibrance, saturation = a.saturation,
+                                    sharpness = a.sharpness, clarity = a.clarity))
+                            }
+                        },
+                        onLocalAi = {
+                            val base = previews[0] ?: return@AiPanel
+                            if (st.source == 1) { apply(st.copy(source = 0)); return@AiPanel }
+                            scope.launch {
+                                busy = "local"
+                                try {
+                                    previews[1] = withContext(Dispatchers.Default) { PhotoPostProcessor.process(base, PostProcessOptions()) }
+                                    apply(st.copy(source = 1))
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (e: Throwable) {
+                                    toastErr(e)
+                                } finally {
+                                    busy = null
+                                }
+                            }
+                        },
+                        onGeminiTone = {
+                            val base = previews[0] ?: return@AiPanel
+                            scope.launch {
+                                busy = "tone"
+                                try {
+                                    val a = getGeminiSmartToneAdjustments(scaleLong(base, 768))
+                                    apply(st.copy(
+                                        exposure = (a.exposure * 0.15f).coerceIn(-0.6f, 0.6f),
+                                        contrast = ((a.contrast - 1f) * 2.5f).coerceIn(-1f, 1f),
+                                        warmth = ((a.gainR - a.gainB) * 3f).coerceIn(-1f, 1f),
+                                        tint = (((a.gainR + a.gainB) / 2f - a.gainG) * 4f).coerceIn(-1f, 1f)
+                                    ))
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (e: Throwable) {
+                                    toastErr(e)
+                                } finally {
+                                    busy = null
+                                }
+                            }
+                        },
+                        onGeminiRecreate = {
+                            val base = previews[0] ?: return@AiPanel
+                            if (st.source == 2) { apply(st.copy(source = 0)); return@AiPanel }
+                            scope.launch {
+                                busy = "gemini"
+                                try {
+                                    val g = recreateImageWithGemini(base)
+                                    geminiFull = g
+                                    previews[2] = scaleLong(g, PREVIEW_SIDE)
+                                    apply(st.copy(source = 2))
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (e: Throwable) {
+                                    toastErr(e)
+                                } finally {
+                                    busy = null
+                                }
+                            }
+                        })
+                    1 -> {
+                        EdSlider(trans.tr("Exposure", "Esposizione"), st.exposure, -1f, 1f, accentColor, { st = st.copy(exposure = it) }, ::commit)
+                        EdSlider(trans.tr("Contrast", "Contrasto"), st.contrast, -1f, 1f, accentColor, { st = st.copy(contrast = it) }, ::commit)
+                        EdSlider(trans.tr("Highlights", "Luci"), st.highlights, -1f, 1f, accentColor, { st = st.copy(highlights = it) }, ::commit)
+                        EdSlider(trans.tr("Shadows", "Ombre"), st.shadows, -1f, 1f, accentColor, { st = st.copy(shadows = it) }, ::commit)
+                    }
+                    2 -> {
+                        EdSlider(trans.tr("Saturation", "Saturazione"), st.saturation, -1f, 1f, accentColor, { st = st.copy(saturation = it) }, ::commit)
+                        EdSlider(trans.tr("Vibrance", "Vividezza"), st.vibrance, -1f, 1f, accentColor, { st = st.copy(vibrance = it) }, ::commit)
+                        EdSlider(trans.tr("Warmth", "Temperatura"), st.warmth, -1f, 1f, accentColor, { st = st.copy(warmth = it) }, ::commit)
+                        EdSlider(trans.tr("Tint", "Tinta"), st.tint, -1f, 1f, accentColor, { st = st.copy(tint = it) }, ::commit)
+                        EdSlider(trans.tr("Fade", "Dissolvenza"), st.fade, 0f, 1f, accentColor, { st = st.copy(fade = it) }, ::commit)
+                    }
+                    3 -> {
+                        EdSlider(trans.tr("Sharpness", "Nitidezza"), st.sharpness, 0f, 1f, accentColor, { st = st.copy(sharpness = it) }, ::commit)
+                        EdSlider(trans.tr("Clarity", "Chiarezza"), st.clarity, 0f, 1f, accentColor, { st = st.copy(clarity = it) }, ::commit)
+                        EdSlider(trans.tr("Noise reduction", "Riduzione rumore"), st.denoise, 0f, 1f, accentColor, { st = st.copy(denoise = it) }, ::commit)
+                        EdSlider(trans.tr("Vignette", "Vignettatura"), st.vignette, -1f, 1f, accentColor, { st = st.copy(vignette = it) }, ::commit)
+                    }
+                    4 -> {
+                        val thumbBase = remember(previews[0]) { previews[0]?.let { scaleLong(it, 120) } }
+                        val thumbs by produceState<List<Bitmap>>(emptyList(), thumbBase) {
+                            value = thumbBase?.let { b -> EditFilters.all.indices.map { PhotoEditEngine.render(b, EditState(filter = it)) } } ?: emptyList()
+                        }
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            itemsIndexed(EditFilters.all) { i, f ->
+                                val sel = st.filter == i
+                                Column(horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.bounceClick { apply(st.copy(filter = i, filterAmount = 1f)) }) {
+                                    Box(Modifier.size(72.dp).clip(RoundedCornerShape(12.dp))
+                                        .border(if (sel) BorderStroke(2.dp, accentColor) else BorderStroke(1.dp, Color.White.copy(0.15f)), RoundedCornerShape(12.dp))) {
+                                        thumbs.getOrNull(i)?.let { Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+                                    }
+                                    Text(trans.tr(f.en, f.itName), color = if (sel) accentColor else Color.White.copy(0.8f), fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                                }
+                            }
+                        }
+                        if (st.filter != 0) EdSlider(trans.tr("Intensity", "Intensità"), st.filterAmount, 0f, 1f, accentColor, { st = st.copy(filterAmount = it) }, ::commit, signed = false)
+                    }
+                    5 -> {
+                        LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            itemsIndexed(EditAspects.labels) { i, label ->
+                                val sel = st.aspect == i
+                                Text(label, color = if (sel) Color.Black else Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clip(RoundedCornerShape(18.dp)).background(if (sel) accentColor else Color.White.copy(0.1f))
+                                        .bounceClick { apply(st.copy(aspect = i)) }.padding(horizontal = 14.dp, vertical = 8.dp))
+                            }
+                        }
+                        EdSlider(trans.tr("Straighten", "Raddrizza"), st.straighten, -30f, 30f, accentColor, { st = st.copy(straighten = it) }, ::commit, degrees = true)
+                        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            EdChip(Icons.Default.RotateLeft, trans.tr("Rotate", "Ruota"), accentColor) { apply(st.copy(rotation = (st.rotation + 3) % 4)) }
+                            EdChip(Icons.Default.Flip, trans.tr("Mirror", "Specchia"), accentColor) { apply(st.copy(flipH = !st.flipH)) }
+                            EdChip(Icons.Default.Refresh, trans.tr("Reset", "Azzera"), accentColor) { apply(EditState()) }
+                        }
+                    }
+                }
+            }
+        }
+
+        val tabsBarContent: @Composable (Modifier) -> Unit = { barMod ->
+            Row(barMod.padding(vertical = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                val tabs = listOf(
+                    Icons.Default.AutoAwesome to trans.tr("AI", "AI"),
+                    Icons.Default.WbSunny to trans.tr("Light", "Luce"),
+                    Icons.Default.Palette to trans.tr("Color", "Colore"),
+                    Icons.Default.Details to trans.tr("Detail", "Dettagli"),
+                    Icons.Default.PhotoFilter to trans.tr("Filters", "Filtri"),
+                    Icons.Default.Crop to trans.tr("Crop", "Ritaglio")
+                )
+                tabs.forEachIndexed { i, (icon, label) ->
+                    Column(Modifier.clip(RoundedCornerShape(12.dp)).bounceClick { tab = i }.padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(icon, label, tint = if (tab == i) accentColor else Color.White.copy(0.65f))
+                        Text(label, fontSize = 10.sp, color = if (tab == i) accentColor else Color.White.copy(0.65f))
+                    }
+                }
+            }
+        }
+
+        when {
+            adaptiveSpec.useSideCameraSplit -> {
+                val isBook = adaptiveSpec.foldState.posture == FoldPosture.BOOK && adaptiveSpec.hingeLeftDp > 0.dp
+                val rightPaneWidth = if (isBook) {
+                    (adaptiveSpec.maxWidth - adaptiveSpec.hingeRightDp).coerceAtLeast(240.dp)
+                } else {
+                    adaptiveSpec.cameraSideDeckWidthDp.coerceIn(300.dp, 400.dp)
+                }
+                Row(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    val leftPaneModifier = if (isBook) {
+                        Modifier.width(adaptiveSpec.hingeLeftDp).fillMaxHeight()
+                    } else {
+                        Modifier.weight(1f).fillMaxHeight()
+                    }
+                    Column(leftPaneModifier) {
+                        topBarContent()
+                        photoPreviewContent(Modifier.weight(1f).fillMaxWidth().padding(bottom = 8.dp))
+                    }
+                    if (isBook && adaptiveSpec.hingeRightDp > adaptiveSpec.hingeLeftDp) {
+                        Spacer(Modifier.width(adaptiveSpec.hingeRightDp - adaptiveSpec.hingeLeftDp))
+                    }
+                    Column(
+                        modifier = Modifier
+                            .width(rightPaneWidth)
+                            .fillMaxHeight()
+                            .background(Color(0xFF0E0E12))
+                            .padding(horizontal = 6.dp, vertical = 8.dp)
+                    ) {
+                        toolPanelContent(Modifier.weight(1f).fillMaxWidth())
+                        tabsBarContent(Modifier.fillMaxWidth())
+                    }
+                }
+            }
+            adaptiveSpec.useTabletopCameraSplit -> {
+                Column(Modifier.fillMaxSize()) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(adaptiveSpec.hingeTopDp)
+                            .statusBarsPadding()
+                    ) {
+                        topBarContent()
+                        photoPreviewContent(Modifier.weight(1f).fillMaxWidth().padding(bottom = 6.dp))
+                    }
+                    Spacer(Modifier.height((adaptiveSpec.hingeBottomDp - adaptiveSpec.hingeTopDp).coerceAtLeast(0.dp)))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .background(Color(0xFF0E0E12))
+                            .navigationBarsPadding()
+                    ) {
+                        toolPanelContent(Modifier.weight(1f).widthIn(max = 640.dp).fillMaxWidth().align(Alignment.CenterHorizontally))
+                        tabsBarContent(Modifier.widthIn(max = 640.dp).fillMaxWidth().align(Alignment.CenterHorizontally))
+                    }
+                }
+            }
+            else -> {
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    topBarContent()
+                    photoPreviewContent(Modifier.weight(1f).fillMaxWidth())
+                    toolPanelContent(
+                        Modifier
+                            .widthIn(max = 600.dp)
+                            .fillMaxWidth()
+                            .align(Alignment.CenterHorizontally)
+                            .heightIn(min = 150.dp, max = 250.dp)
+                    )
+                    tabsBarContent(
+                        Modifier
+                            .widthIn(max = 600.dp)
+                            .fillMaxWidth()
+                            .align(Alignment.CenterHorizontally)
+                    )
+                }
+            }
+        }
+
+        if (busy != null || saving) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(0.6f)).pointerInput(Unit) { detectTapGestures { } }, contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(color = accentColor)
+                    Text(
+                        if (saving) trans.tr("Saving…", "Salvataggio…") else trans.tr("AI is working…", "L'AI sta lavorando…"),
+                        color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+    }
+
+    if (confirmExit) {
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            containerColor = Color(0xFF1C1C1F),
+            titleContentColor = Color.White,
+            textContentColor = Color.White.copy(0.7f),
+            title = { Text(trans.tr("Discard changes?", "Scartare le modifiche?")) },
+            text = { Text(trans.tr("Your edits will be lost.", "Le modifiche andranno perse.")) },
+            confirmButton = { Box(Modifier.clip(CircleShape).bounceClick { confirmExit = false; onClose() }.padding(horizontal = 12.dp, vertical = 8.dp)) { Text(trans.tr("Discard", "Scarta"), color = Color(0xFFFF5252), fontWeight = FontWeight.SemiBold) } },
+            dismissButton = { Box(Modifier.clip(CircleShape).bounceClick { confirmExit = false }.padding(horizontal = 12.dp, vertical = 8.dp)) { Text(trans.tr("Keep editing", "Continua"), color = accentColor, fontWeight = FontWeight.SemiBold) } }
+        )
+    }
+}
+
+@Composable
+private fun AiPanel(
+    st: EditState, busy: String?, accent: Color, trans: Trans6,
+    onAuto: () -> Unit, onLocalAi: () -> Unit, onGeminiTone: () -> Unit, onGeminiRecreate: () -> Unit
+) {
+    @Composable
+    fun card(icon: ImageVector, title: String, sub: String, active: Boolean, onClick: () -> Unit) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).clip(RoundedCornerShape(16.dp))
+                .background(Color.White.copy(if (active) 0.14f else 0.07f))
+                .border(if (active) BorderStroke(1.5.dp, accent) else BorderStroke(0.dp, Color.Transparent), RoundedCornerShape(16.dp))
+                .bounceClick(enabled = busy == null) { onClick() }.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(icon, null, tint = accent)
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(sub, color = Color.White.copy(0.6f), fontSize = 11.sp)
+            }
+            if (active) Icon(Icons.Default.Check, null, tint = accent)
+        }
+    }
+    card(Icons.Default.AutoFixHigh, trans.tr("Auto enhance", "Migliora in automatico"),
+        trans.tr("Analyzes the photo and sets light & color. Instant, offline.", "Analizza la foto e regola luce e colore. Istantaneo, offline."), false, onAuto)
+    card(Icons.Default.Hd, trans.tr("Detail & noise AI", "Dettagli e rumore AI"),
+        trans.tr("Cleans noise and recovers detail on the device.", "Pulisce il rumore e recupera dettaglio sul telefono."), st.source == 1, onLocalAi)
+    card(Icons.Default.Tune, trans.tr("Smart tones (Gemini)", "Toni intelligenti (Gemini)"),
+        trans.tr("Gemini suggests exposure, contrast and white balance.", "Gemini suggerisce esposizione, contrasto e bilanciamento."), false, onGeminiTone)
+    card(Icons.Default.AutoAwesome, trans.tr("Recreate with Gemini", "Ricrea con Gemini"),
+        trans.tr("Rebuilds the image with generative AI (needs internet).", "Rigenera l'immagine con l'AI generativa (serve internet)."), st.source == 2, onGeminiRecreate)
+}
+
+@Composable
+private fun EdSlider(
+    label: String, value: Float, min: Float, max: Float, accent: Color,
+    onChange: (Float) -> Unit, onCommit: () -> Unit, signed: Boolean = true, degrees: Boolean = false
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Row(
+            Modifier.fillMaxWidth().pointerInput(Unit) { detectTapGestures(onDoubleTap = { onChange(0f); onCommit() }) },
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, color = Color.White.copy(0.85f), fontSize = 13.sp)
+            val txt = if (degrees) "%.1f°".format(value) else "${(value * 100).roundToInt()}"
+            Text(txt, color = if (abs(value) > 0.001f) accent else Color.White.copy(0.5f), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = value, onValueChange = onChange, onValueChangeFinished = onCommit, valueRange = min..max,
+            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent, inactiveTrackColor = Color.White.copy(0.18f))
+        )
+    }
+}
+
+@Composable
+private fun EdIcon(icon: ImageVector, accent: Color, enabled: Boolean = true, onClick: () -> Unit) {
+    BouncyIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(0.1f))) {
+        Icon(icon, null, tint = if (enabled) Color.White else Color.White.copy(0.3f))
+    }
+}
+
+@Composable
+private fun EdChip(icon: ImageVector, label: String, accent: Color, onClick: () -> Unit) {
+    Row(
+        Modifier.clip(RoundedCornerShape(18.dp)).background(Color.White.copy(0.1f)).bounceClick { onClick() }.padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(icon, null, tint = accent, modifier = Modifier.size(18.dp))
+        Text(label, color = Color.White, fontSize = 12.sp)
+    }
+}
