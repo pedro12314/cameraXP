@@ -45,4 +45,4 @@ AI scene analysis uses the Gemini API and requires your own API key.
 
 The app is still under active development, so some features may not work on all devices.
 
-from pedrotech33
+from pedrotech33 and claude + gemini tools
