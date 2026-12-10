@@ -6,7 +6,9 @@ package com.example.ui.camera
  * Salva SEMPRE una copia (EDIT_...) in Pictures/CAMERA_XP: l'originale non viene toccato.
  */
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -46,13 +48,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private const val EXPORT_MAX_SIDE = 4096   // lato lungo massimo della copia salvata
-private const val PREVIEW_SIDE = 1280      // lato lungo dell'anteprima live
+// Le dimensioni (bozza / anteprima / salvataggio) dipendono dal telefono: vedi EditPerf in PhotoEditEngine.kt
 
 private fun Trans6.tr(en: String, itText: String): String = this(en, itText, en, en, en, en)
 
@@ -81,7 +83,9 @@ fun PhotoEditorScreen(
     val scope = rememberCoroutineScope()
 
     // sorgenti: 0 originale, 1 Migliora AI locale, 2 Gemini (anteprime) + originale a piena risoluzione
-    var full by remember { mutableStateOf<Bitmap?>(null) }
+    val perf = remember { EditPerf.forDevice(context) }
+    val sessions = remember { EditSessions(perf.draftSide) }
+    val shownState = remember { mutableStateOf<Bitmap?>(null) }   // letto SOLO da EditorPreviewBox
     val previews = remember { mutableStateListOf<Bitmap?>(null, null, null) }
     var geminiFull by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -93,25 +97,33 @@ fun PhotoEditorScreen(
     fun apply(n: EditState) { st = n; commit() }
 
     var tab by remember { mutableIntStateOf(0) }
-    var shown by remember { mutableStateOf<Bitmap?>(null) }
     var comparing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
-    val dirty = st != EditState()
+    val dirty by remember { derivedStateOf { st != EditState() } }   // non ricompone la schermata ad ogni tick dello slider
 
     LaunchedEffect(media.uri) {
-        val f = GalleryThumbs.loadFull(context, media.uri, EXPORT_MAX_SIDE)
+        // decodifica solo a risoluzione da anteprima: apertura veloce e poca RAM (prima 4096 px = ~64 MB)
+        val f = GalleryThumbs.loadFull(context, media.uri, perf.fineSide * 5 / 4)
         if (f == null) { Toast.makeText(context, trans.tr("Cannot open photo", "Impossibile aprire la foto"), Toast.LENGTH_SHORT).show(); onClose(); return@LaunchedEffect }
-        full = f
-        previews[0] = withContext(Dispatchers.Default) { scaleLong(f, PREVIEW_SIDE) }
+        val small = withContext(Dispatchers.Default) { scaleLong(f, perf.fineSide) }
+        if (small !== f) f.recycle()
+        previews[0] = small
     }
 
-    // anteprima live: si rifa' ad ogni modifica, la precedente viene annullata
-    LaunchedEffect(st, previews[0], previews[1], previews[2]) {
-        val src = previews[st.source] ?: previews[0] ?: return@LaunchedEffect
-        delay(16)
-        shown = PhotoEditEngine.render(src, st)
+    // Anteprima live a due fasi: BOZZA piccola subito (fluida anche su telefoni lenti) e, quando ti fermi,
+    // versione FINALE nitida. Un nuovo movimento annulla il lavoro in corso (collectLatest).
+    LaunchedEffect(Unit) {
+        snapshotFlow { st to previews.toList() }.collectLatest { (s0, _) ->
+            val idx = if (previews[s0.source] != null) s0.source else 0
+            val base = previews[idx] ?: return@collectLatest
+            val t0 = SystemClock.elapsedRealtime()
+            shownState.value = sessions.draft(idx, base).render(s0)
+            sessions.noteDraftTime(SystemClock.elapsedRealtime() - t0)
+            delay(perf.idleMs)
+            shownState.value = sessions.fine(idx, base).render(s0)
+        }
     }
 
     val drawerVisible = LocalEditDrawerVisible.current
@@ -193,30 +205,35 @@ fun PhotoEditorScreen(
                     contentAlignment = Alignment.Center
                 ) { Icon(Icons.Default.Compare, null, tint = if (comparing) accentColor else Color.White) }
                 Spacer(Modifier.width(4.dp))
-                val saveEnabled = dirty && !saving && full != null
+                val saveEnabled = dirty && !saving && previews[0] != null
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(22.dp))
                         .background(if (saveEnabled) accentColor else Color.White.copy(0.12f))
                         .bounceClick(enabled = saveEnabled) {
-                            val f = full ?: return@bounceClick
                             scope.launch {
                                 saving = true
-                                try {
-                                    val src = when (st.source) {
-                                        1 -> withContext(Dispatchers.Default) { PhotoPostProcessor.process(f, PostProcessOptions()) }
-                                        2 -> geminiFull ?: f
-                                        else -> f
+                                val snapshot = st
+                                var side = perf.exportSide
+                                var uri: Uri? = null
+                                for (attempt in 0..2) {
+                                    try {
+                                        uri = exportCopy(context, media.uri, snapshot, side, geminiFull)
+                                        break
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (oom: OutOfMemoryError) {
+                                        // poca RAM: riprova con una copia piu' piccola invece di chiudere l'app
+                                        side = (side * 0.7f).toInt()
+                                        System.gc()
+                                    } catch (e: Throwable) {
+                                        break
                                     }
-                                    val out = PhotoEditEngine.render(src, st)
-                                    val uri = saveBitmapToGallery(context, out, "EDIT_")
-                                    if (uri != null) {
-                                        Toast.makeText(context, trans.tr("Saved a copy", "Copia salvata"), Toast.LENGTH_SHORT).show()
-                                        onSaved(uri)
-                                    } else Toast.makeText(context, trans.tr("Save failed", "Salvataggio non riuscito"), Toast.LENGTH_SHORT).show()
-                                } catch (e: Throwable) {
-                                    Toast.makeText(context, trans.tr("Save failed", "Salvataggio non riuscito"), Toast.LENGTH_SHORT).show()
                                 }
+                                if (uri != null) {
+                                    Toast.makeText(context, trans.tr("Saved a copy", "Copia salvata"), Toast.LENGTH_SHORT).show()
+                                    onSaved(uri)
+                                } else Toast.makeText(context, trans.tr("Save failed", "Salvataggio non riuscito"), Toast.LENGTH_SHORT).show()
                                 saving = false
                             }
                         }
@@ -233,17 +250,14 @@ fun PhotoEditorScreen(
         }
 
         val photoPreviewContent: @Composable (Modifier) -> Unit = { previewMod ->
-            Box(previewMod, contentAlignment = Alignment.Center) {
-                val bmp = if (comparing) previews[0] else (shown ?: previews[0])
-                if (bmp != null) Image(bmp.asImageBitmap(), null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp))
-                else CircularProgressIndicator(color = accentColor)
-                if (comparing) Text(
-                    trans.tr("Original", "Originale"),
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).background(Color.Black.copy(0.6f), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 3.dp)
-                )
-            }
+            EditorPreviewBox(
+                modifier = previewMod,
+                shown = shownState,
+                original = previews[0],
+                comparing = comparing,
+                accent = accentColor,
+                originalLabel = trans.tr("Original", "Originale")
+            )
         }
 
         val toolPanelContent: @Composable (Modifier) -> Unit = { panelMod ->
@@ -305,7 +319,7 @@ fun PhotoEditorScreen(
                                 try {
                                     val g = recreateImageWithGemini(base)
                                     geminiFull = g
-                                    previews[2] = scaleLong(g, PREVIEW_SIDE)
+                                    previews[2] = scaleLong(g, perf.fineSide)
                                     apply(st.copy(source = 2))
                                 } catch (c: CancellationException) {
                                     throw c
@@ -336,7 +350,7 @@ fun PhotoEditorScreen(
                         EdSlider(trans.tr("Vignette", "Vignettatura"), st.vignette, -1f, 1f, accentColor, { st = st.copy(vignette = it) }, ::commit)
                     }
                     4 -> {
-                        val thumbBase = remember(previews[0]) { previews[0]?.let { scaleLong(it, 120) } }
+                        val thumbBase = remember(previews[0]) { previews[0]?.let { scaleLong(it, 96) } }
                         val thumbs by produceState<List<Bitmap>>(emptyList(), thumbBase) {
                             value = thumbBase?.let { b -> EditFilters.all.indices.map { PhotoEditEngine.render(b, EditState(filter = it)) } } ?: emptyList()
                         }
@@ -569,4 +583,81 @@ private fun EdChip(icon: ImageVector, label: String, accent: Color, onClick: () 
         Icon(icon, null, tint = accent, modifier = Modifier.size(18.dp))
         Text(label, color = Color.White, fontSize = 12.sp)
     }
+}
+
+
+// =====================================================================================================
+//  Ottimizzazioni (fascia bassa)
+// =====================================================================================================
+
+/** Sessioni di rendering in cache: bozza piccola + finale, per ciascuna sorgente (0 originale, 1 AI, 2 Gemini). */
+private class EditSessions(var draftSide: Int) {
+    private val srcs = arrayOfNulls<Bitmap>(3)
+    private val fines = arrayOfNulls<EditSession>(3)
+    private val drafts = arrayOfNulls<EditSession>(3)
+    private var ema = 0f
+
+    fun fine(i: Int, bmp: Bitmap): EditSession {
+        if (srcs[i] !== bmp) { srcs[i] = bmp; fines[i] = EditSession(bmp); drafts[i] = null }
+        return fines[i]!!
+    }
+
+    fun draft(i: Int, bmp: Bitmap): EditSession {
+        fine(i, bmp)
+        var d = drafts[i]
+        if (d == null) { d = EditSession(scaleLong(bmp, draftSide)); drafts[i] = d }
+        return d
+    }
+
+    /** Se la bozza impiega troppo (>42 ms in media) la rimpicciolisce: l'app si adatta da sola al telefono. */
+    fun noteDraftTime(ms: Long) {
+        ema = if (ema == 0f) ms.toFloat() else ema * 0.7f + ms * 0.3f
+        if (ema > 42f && draftSide > 320) {
+            draftSide = (draftSide * 0.8f).toInt().coerceAtLeast(320)
+            drafts.fill(null)
+            ema = 0f
+        }
+    }
+}
+
+/** Foto in anteprima: legge lo stato "shown" qui dentro, cosi' ad ogni fotogramma si ricompone solo questa funzione. */
+@Composable
+private fun EditorPreviewBox(
+    modifier: Modifier,
+    shown: State<Bitmap?>,
+    original: Bitmap?,
+    comparing: Boolean,
+    accent: Color,
+    originalLabel: String
+) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        val bmp = if (comparing) original else (shown.value ?: original)
+        if (bmp != null) {
+            val img = remember(bmp) { bmp.asImageBitmap() }
+            Image(img, null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp))
+        } else CircularProgressIndicator(color = accent)
+        if (comparing) Text(
+            originalLabel,
+            color = Color.White,
+            fontSize = 12.sp,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp).background(Color.Black.copy(0.6f), RoundedCornerShape(10.dp)).padding(horizontal = 10.dp, vertical = 3.dp)
+        )
+    }
+}
+
+/**
+ * Salvataggio a basso consumo di RAM: legge l'originale a risoluzione "side" SOLO ora, applica le modifiche
+ * a strisce e libera ogni bitmap appena non serve piu'.
+ */
+private suspend fun exportCopy(context: Context, uri: Uri, st: EditState, side: Int, gemini: Bitmap?): Uri? {
+    var src: Bitmap = (if (st.source == 2 && gemini != null) scaleLong(gemini, side) else GalleryThumbs.loadFull(context, uri, side))
+        ?: return null
+    if (st.source == 1) {
+        val ai = PhotoPostProcessor.process(src, PostProcessOptions())
+        if (ai !== src) { src.recycle(); src = ai }
+    }
+    val out = PhotoEditEngine.render(src, st)
+    if (out !== src && st.source != 2) src.recycle()   // libera l'originale prima di comprimere il JPEG
+    val saved = saveBitmapToGallery(context, out, "EDIT_")
+    return saved
 }

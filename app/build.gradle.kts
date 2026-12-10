@@ -15,7 +15,7 @@ android {
     minSdk = 24
     targetSdk = 36
     versionCode = 6
-    versionName = "5.1"
+    versionName = "5.1.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -109,6 +109,7 @@ dependencies {
   implementation("com.google.mlkit:face-detection:16.1.7")
   implementation("com.google.mlkit:object-detection:17.0.2")
   implementation("com.google.mlkit:barcode-scanning:17.3.0")
+  implementation("org.opencv:opencv:4.10.0")   // rilevamento e raddrizzamento documenti
   implementation("com.google.mediapipe:tasks-vision:0.10.21")
   implementation("androidx.work:work-runtime-ktx:2.10.0")
   testImplementation(libs.androidx.compose.ui.test.junit4)

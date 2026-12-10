@@ -20,8 +20,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import android.hardware.camera2.CaptureRequest
+import kotlin.math.abs
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.SizeTransform
 import androidx.compose.ui.geometry.CornerRadius
@@ -371,6 +374,7 @@ fun CameraScreen(modifier: Modifier = Modifier) {
 }
 
 @SuppressLint("MissingPermission")
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -378,7 +382,19 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val hazeState = remember { HazeState() }
     val cameraBackdrop = rememberLayerBackdrop()
-    var physicalCameraIdsList by remember { mutableStateOf(queryBackPhysicalCameraIds(context)) }
+    val manager = remember(context) {
+        context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+    }
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    LaunchedEffect(Unit) {
+        cameraProvider = suspendCoroutine<ProcessCameraProvider> { continuation ->
+            ProcessCameraProvider.getInstance(context).also { future ->
+                future.addListener({
+                    continuation.resume(future.get())
+                }, ContextCompat.getMainExecutor(context))
+            }
+        }
+    }
     var selectedCameraIndex by remember { mutableIntStateOf(0) }
     var lensSwitchNotification by remember { mutableStateOf<String?>(null) }
 
@@ -425,7 +441,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var geminiStatusMessage by remember { mutableStateOf("") }
     var camera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
     var isZoomDragging by remember { mutableStateOf(false) }
-    var targetZoomRatio by remember { mutableFloatStateOf(0.6f) }
+    var targetZoomRatio by remember { mutableFloatStateOf(1.0f) }
     val smoothZoom = rememberSmoothZoom(target = if (isFrontCamera) targetZoomRatio.coerceAtMost(2f) else targetZoomRatio, isDragging = isZoomDragging)
     val zoomRatio = smoothZoom.ui
     val freezeFrame = remember { FreezeFrameState() }
@@ -447,7 +463,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     val sceneFraming = rememberSceneFramingController(
         grabFrame = { try { previewViewInstance?.bitmap } catch (t: Throwable) { null } },
         getZoom = { zoomRatio },
-        setZoom = { z -> targetZoomRatio = z.coerceIn(if (isFrontCamera) 1f else 0.6f, if (isFrontCamera) 2f else maxZoomRatio.coerceAtMost(15f)) },
+        setZoom = { z ->
+            val minZ = if (isFrontCamera) 1f else (camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f)
+            targetZoomRatio = z.coerceIn(minZ, if (isFrontCamera) 2f else maxZoomRatio.coerceAtMost(15f))
+        },
         apiKey = com.example.BuildConfig.GEMINI_API_KEY
     )
     val isFramingBusy = sceneFraming.phase == FramingPhase.SCANNING || sceneFraming.phase == FramingPhase.GUIDING
@@ -511,8 +530,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             }
         }
     }
-    
-    var backCameras by remember { mutableStateOf<List<androidx.camera.core.CameraInfo>>(emptyList()) }
     
     var isConcurrentSupported by remember { mutableStateOf(false) }
     var currentBoundCameraKey by remember { mutableStateOf("") }
@@ -598,7 +615,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     
     var isSeamlessZoomEnabled by remember { mutableStateOf(CameraPreferences.isSeamlessZoomEnabled(context)) }
     var activePhysicalCameraId by remember { mutableStateOf<String?>(null) }
-    val useSeamlessZoom = isSeamlessZoomEnabled && physicalCameraIdsList.size > 1
     
     var isGeminiRawPipelineEnabled by remember { mutableStateOf(CameraPreferences.isGeminiRawPipelineEnabled(context)) }
     val isOsOptimizationEnabled = true
@@ -651,225 +667,54 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var dismissedAlertKeys by remember { mutableStateOf(setOf<String>()) }
     val islandAlert = rememberIslandAlertState(context, dismissedAlertKeys)
     
+    val backCameras = remember(cameraProvider) {
+        val cp = cameraProvider ?: return@remember emptyList()
+        cp.availableCameraInfos.filter {
+            it.lensFacing == CameraSelector.LENS_FACING_BACK
+        }
+    }
+    val defaultBackId = remember(cameraProvider) {
+        val cp = cameraProvider ?: return@remember null
+        runCatching {
+            CameraSelector.DEFAULT_BACK_CAMERA
+                .filter(cp.availableCameraInfos).firstOrNull()
+                ?.let { Camera2CameraInfo.from(it).cameraId }
+        }.getOrNull()
+    }
+    val lenses = remember(cameraProvider, backCameras) {
+        if (cameraProvider == null) emptyList()
+        else LensDiscovery.discover(manager, backCameras, defaultBackId)
+    }
+    val useSeamlessZoom = isSeamlessZoomEnabled && lenses.size > 1
+
     // If seamless zoom is active and we have an active physical camera ID feedback from the sensor,
-    // we map that physical ID to our selected camera index so the UI highlights the correct lens!
-    LaunchedEffect(activePhysicalCameraId, physicalCameraIdsList, useSeamlessZoom, isFrontCamera) {
-        if (!isFrontCamera && useSeamlessZoom && activePhysicalCameraId != null && physicalCameraIdsList.isNotEmpty()) {
-            val matchedIndex = physicalCameraIdsList.indexOf(activePhysicalCameraId)
+    // we map that physical ID to our discovered lens index so the UI highlights the correct lens!
+    LaunchedEffect(activePhysicalCameraId, lenses, useSeamlessZoom, isFrontCamera) {
+        if (!isFrontCamera && useSeamlessZoom && activePhysicalCameraId != null && lenses.isNotEmpty()) {
+            val matchedIndex = lenses.indexOfFirst { it.id == activePhysicalCameraId }
             if (matchedIndex >= 0 && selectedCameraIndex != matchedIndex) {
                 selectedCameraIndex = matchedIndex
             }
         }
     }
 
-    val lensList = remember(physicalCameraIdsList, backCameras) {
-        val list = mutableListOf<LensInfo>()
-        val manager = context.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-
-        var mainFocalLength = 4.3f
-        val mainCameraInfo = backCameras.firstOrNull { info ->
-            try {
-                androidx.camera.camera2.interop.Camera2CameraInfo.from(info).cameraId == "0"
-            } catch (e: Exception) {
-                false
-            }
-        } ?: backCameras.firstOrNull()
-
-        if (mainCameraInfo != null) {
-            try {
-                val c2Info = androidx.camera.camera2.interop.Camera2CameraInfo.from(mainCameraInfo)
-                val focalLengths = c2Info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                mainFocalLength = focalLengths?.firstOrNull() ?: 4.3f
-            } catch (e: Exception) {
-                mainFocalLength = 4.3f
-            }
+    val lensList = remember(lenses) {
+        val list = lenses.map {
+            LensInfo(it.id, it.label, it.baseZoom, null, it.cameraInfo)
         }
-
-        val addedSensorIds = mutableSetOf<String>()
-        // Cameras logiche "aggregate" (multi-cam, ownPhysicalSubIds.size > 1) che
-        // vengono saltate nel primo giro perché le loro lenti fisiche verranno
-        // aggiunte singolarmente nel secondo giro. Se PERÒ nessuna delle loro
-        // physicalCameraIds viene poi effettivamente aggiunta (characteristics non
-        // leggibili, filtro RGB troppo severo, ecc.) dobbiamo comunque aggiungere la
-        // camera logica stessa come fallback, altrimenti quell'obiettivo sparisce del
-        // tutto dalla lista.
-        data class PendingLogical(val cameraId: String, val cameraInfo: androidx.camera.core.CameraInfo, val ownPhysicalSubIds: Set<String>)
-        val pendingLogicals = mutableListOf<PendingLogical>()
-
-        fun isLikelyColorLens(chars: android.hardware.camera2.CameraCharacteristics): Boolean {
-            // Molte lenti fisiche "solo streaming" (usate esclusivamente dentro una
-            // camera logica multi-cam) NON riportano la capability BACKWARD_COMPATIBLE
-            // anche se sono normalissimi sensori RGB: quel controllo era troppo severo
-            // e faceva sparire obiettivi validi. Ora includiamo per default ed
-            // escludiamo solo se è verificabile che il sensore è mono o depth-only.
-            val cfa = try {
-                chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
-            } catch (e: Exception) { null }
-            if (cfa != null && cfa == android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO) {
-                return false
-            }
-            val capabilities = chars.get(android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-            if (capabilities != null &&
-                capabilities.contains(android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) &&
-                !capabilities.contains(android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) {
-                return false
-            }
-            return true
-        }
-
-        backCameras.forEach { cameraInfo ->
-            val c2Info = try { androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo) } catch (e: Exception) { null }
-            val cameraId = c2Info?.cameraId ?: "0"
-
-            if (!addedSensorIds.contains(cameraId)) {
-                val ownPhysicalSubIds: Set<String> = try {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                        manager.getCameraCharacteristics(cameraId).physicalCameraIds
-                    } else emptySet()
-                } catch (e: Exception) { emptySet() }
-
-                if (ownPhysicalSubIds.size > 1 && physicalCameraIdsList.size > 1) {
-                    pendingLogicals.add(PendingLogical(cameraId, cameraInfo, ownPhysicalSubIds))
-                    return@forEach
-                }
-
-                addedSensorIds.add(cameraId)
-
-                var focalLength: Float
-                if (c2Info != null) {
-                    val chars = manager.getCameraCharacteristics(cameraId)
-                    val focalLengths = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    focalLength = focalLengths?.firstOrNull() ?: 4.3f
-                } else {
-                    focalLength = 4.3f
-                }
-
-                val baseZoom = if (cameraId == "0") 1.0f else {
-                    val ratio = focalLength / mainFocalLength
-                    when {
-                        ratio < 0.85f -> if (ratio < 0.75f) 0.5f else 0.6f
-                        ratio >= 0.85f && ratio < 1.35f -> 1.0f
-                        ratio >= 1.35f && ratio < 4.0f -> 3.0f
-                        ratio >= 4.0f -> 5.0f
-                        else -> 1.0f
-                    }
-                }
-                
-                var label = when (baseZoom) {
-                    0.5f, 0.6f -> "UW"
-                    1.0f -> "W"
-                    3.0f -> "T"
-                    5.0f -> "T+"
-                    else -> "W"
-                }
-
-                list.add(LensInfo(id = "logical_$cameraId", label = label, baseZoom = baseZoom, physicalId = null, cameraInfo = cameraInfo))
-            }
-        }
-
-        if (physicalCameraIdsList.size > 1 && mainCameraInfo != null) {
-            physicalCameraIdsList.forEach { physId ->
-                if (!addedSensorIds.contains(physId)) {
-                    try {
-                        val physChars = manager.getCameraCharacteristics(physId)
-                        if (isLikelyColorLens(physChars)) {
-                            addedSensorIds.add(physId)
-
-                            val focalLengths = physChars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                            val focalLength = focalLengths?.firstOrNull() ?: 4.3f
-
-                            val baseZoom = run {
-                                val ratio = focalLength / mainFocalLength
-                                when {
-                                    ratio in 0.01f..0.85f -> if (ratio < 0.75f) 0.5f else 0.6f
-                                    ratio in 0.85f..1.35f -> 1.0f
-                                    ratio in 1.35f..4.0f -> 3.0f
-                                    ratio > 4.0f -> 5.0f
-                                    else -> 1.0f
-                                }
-                            }
-                            
-                            val label = when (baseZoom) {
-                                0.5f, 0.6f -> "UW"
-                                1.0f -> "W"
-                                3.0f -> "T"
-                                5.0f -> "T+"
-                                else -> "W"
-                            }
-
-                            list.add(LensInfo(id = "physical_$physId", label = label, baseZoom = baseZoom, physicalId = physId, cameraInfo = mainCameraInfo))
-                        }
-                    } catch (e: Exception) {
-                        Log.e("LensDebug", "Failed to interrogate physical camera $physId", e)
-                    }
-                }
-            }
-        }
-
-        // Fallback: se una camera logica multi-cam era stata accantonata ma nessuna
-        // delle sue lenti fisiche è finita in lista, la aggiungiamo comunque.
-        pendingLogicals.forEach { pending ->
-            val anyChildAdded = pending.ownPhysicalSubIds.any { addedSensorIds.contains(it) }
-            if (!anyChildAdded && !addedSensorIds.contains(pending.cameraId)) {
-                addedSensorIds.add(pending.cameraId)
-                var focalLength: Float
-                try {
-                    val chars = manager.getCameraCharacteristics(pending.cameraId)
-                    val focalLengths = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    focalLength = focalLengths?.firstOrNull() ?: mainFocalLength
-                } catch (e: Exception) {
-                    focalLength = mainFocalLength
-                }
-                
-                val baseZoom = if (pending.cameraId == "0") 1.0f else {
-                    val ratio = focalLength / mainFocalLength
-                    when {
-                        ratio < 0.85f -> if (ratio < 0.75f) 0.5f else 0.6f
-                        ratio >= 0.85f && ratio < 1.35f -> 1.0f
-                        ratio >= 1.35f && ratio < 4.0f -> 3.0f
-                        ratio >= 4.0f -> 5.0f
-                        else -> 1.0f
-                    }
-                }
-                
-                val label = when (baseZoom) {
-                    0.5f, 0.6f -> "UW"
-                    1.0f -> "W"
-                    3.0f -> "T"
-                    5.0f -> "T+"
-                    else -> "W"
-                }
-                
-                list.add(LensInfo(id = "logical_${pending.cameraId}", label = label, baseZoom = baseZoom, physicalId = null, cameraInfo = pending.cameraInfo))
-            }
-        }
-
-        if (list.isEmpty()) {
-            list.add(LensInfo(id = "logical_0", label = "W", baseZoom = 1.0f, physicalId = null, cameraInfo = mainCameraInfo))
-        } else {
-            // Guarantee at least one W camera exists for fallback
-            if (list.none { it.baseZoom == 1.0f }) {
-                list.add(LensInfo(id = "logical_0", label = "W", baseZoom = 1.0f, physicalId = null, cameraInfo = mainCameraInfo))
-            }
-        }
-
-        list.sortBy { it.baseZoom }
-
-        val uniqueLenses = mutableListOf<LensInfo>()
-        list.forEach { lens ->
-            var label = lens.label
-            var suffix = 1
-            while (uniqueLenses.any { it.label == label }) {
-                suffix++
-                label = "${lens.label}$suffix"
-            }
-            uniqueLenses.add(lens.copy(label = label))
-        }
-        uniqueLenses
+        list
     }
 
-    val cameraLabelsAndZooms = remember(lensList) {
-        lensList.map { it.label to it.baseZoom }
+    val cameraLabelsAndZooms = remember(lenses, lensList) {
+        if (lenses.isNotEmpty()) {
+            lenses.map { it.buttonText to it.baseZoom }
+        } else {
+            lensList.map { lens ->
+                val text = if (abs(lens.baseZoom - 1f) < 0.05f) lens.label
+                else "${lens.label} ${"%.1f".format(lens.baseZoom)}×"
+                text to lens.baseZoom
+            }
+        }
     }
 
     val selectedLens = remember(selectedCameraIndex, lensList) {
@@ -879,8 +724,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var isInitialLensSelected by remember { mutableStateOf(false) }
     LaunchedEffect(cameraLabelsAndZooms) {
         if (!isInitialLensSelected && cameraLabelsAndZooms.isNotEmpty()) {
-            smoothZoom.jumpNext() // all'avvio niente animazione 0.6x→1x
-            val wIndex = cameraLabelsAndZooms.indexOfFirst { it.first == "W" }
+            smoothZoom.jumpNext()
+            val wIndex = cameraLabelsAndZooms.indexOfFirst {
+                abs(it.second - 1f) < 0.05f || it.first == "W"
+            }
             if (wIndex >= 0) {
                 selectedCameraIndex = wIndex
                 targetZoomRatio = cameraLabelsAndZooms[wIndex].second
@@ -893,10 +740,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     }
 
     val actualCameraKey = if (isFrontCamera) "front" else "logical_back"
-    // Chiave della lente fisica selezionata: senza questa, cambiare su teleobiettivo
-    // non ricrea preview/capture con setPhysicalCameraId e resta la lente wide.
-    val lensKey = if (isFrontCamera || useSeamlessZoom) "auto"
-        else (selectedLens?.physicalId ?: selectedLens?.id ?: "none")
+    val lensKey = actualCameraKey
 
     var selectedAspectRatio by rememberSaveable { mutableStateOf(CameraPreferences.getAspectRatio(context)) }
     // In PRO il mirino sta sopra la plancia strumenti: Full e 9:16 diventano 3:4 (anche nel ritaglio della foto)
@@ -953,12 +797,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     })
             } catch (e: Exception) {
                 Log.e("CameraScreen", "Failed to register physical camera listener", e)
-            }
-        } else if (!isFrontCamera) {
-            val targetId = selectedLens?.physicalId
-            if (targetId != null) {
-                androidx.camera.camera2.interop.Camera2Interop.Extender(builder)
-                    .setPhysicalCameraId(targetId)
             }
         }
 
@@ -1017,7 +855,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         val camIdInt = if (isFrontCamera) {
             frontCamIdStr?.toIntOrNull() ?: 1
         } else {
-            selectedLens?.id?.toIntOrNull() ?: actualCameraKey.toIntOrNull() ?: 0
+            defaultBackId?.toIntOrNull() ?: 0
         }
         val deviceSupportedQualities = mutableListOf<Quality>()
         try {
@@ -1074,17 +912,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 builder.setVideoStabilizationEnabled(true)
             } catch (e: Exception) {
                 Log.w("CameraScreen", "Video stabilization non abilitabile", e)
-            }
-        }
-        if (!useSeamlessZoom && !isFrontCamera) {
-            try {
-                val targetId = selectedLens?.physicalId
-                if (targetId != null) {
-                    androidx.camera.camera2.interop.Camera2Interop.Extender(builder)
-                        .setPhysicalCameraId(targetId)
-                }
-            } catch (e: Exception) {
-                Log.e("CameraScreen", "Failed to set physical camera ID on videoCapture", e)
             }
         }
 
@@ -1174,9 +1001,9 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     val minZoomRatio = if (isFrontCamera || isTimelapseMode || isSlowMoMode || isVideoMode || isLockMode) {
         1f
     } else {
-        val nativeMin = camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 0.6f
-        val currentBaseZoom = if (useSeamlessZoom) 1.0f else (selectedLens?.baseZoom ?: 1.0f)
-        nativeMin * currentBaseZoom
+        camera?.cameraInfo?.zoomState?.value?.minZoomRatio
+            ?: lenses.minOfOrNull { it.baseZoom }
+            ?: 1f
     }
     
     // ferma la scansione se inizi a registrare o apri le impostazioni
@@ -1192,10 +1019,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             val cam = camera
             if (cam != null) {
                 val camera2Info = androidx.camera.camera2.interop.Camera2CameraInfo.from(cam.cameraInfo)
-                val map = camera2Info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                val sizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)
-                if (sizes != null && sizes.isNotEmpty()) {
-                    sizes.forEach { size ->
+                val addSizes: (Array<android.util.Size>?) -> Unit = { sizes ->
+                    sizes?.forEach { size ->
                         val mp = (size.width.toLong() * size.height.toLong() / 1_000_000f)
                         val roundedMp = if (mp >= 10f) {
                             Math.round(mp).toFloat()
@@ -1207,12 +1032,22 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         }
                     }
                 }
+                val map = camera2Info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                addSizes(map?.getOutputSizes(android.graphics.ImageFormat.JPEG))
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    val maxResMap = camera2Info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                    addSizes(maxResMap?.getOutputSizes(android.graphics.ImageFormat.JPEG))
+                }
             }
         } catch (e: Exception) {
             Log.e("CameraScreen", "Error reading supported resolutions", e)
         }
-        // Solo risoluzioni che il sensore supporta davvero (niente voci che poi non fanno effetto)
-        if (list.isEmpty()) list.add(12f)
+        // Garantisci sempre almeno fino a 50 MP tra le opzioni selezionabili (oltre alle risoluzioni native del sensore)
+        listOf(12f, 24f, 50f).forEach { std ->
+            if (list.none { kotlin.math.abs(it - std) < 0.6f }) {
+                list.add(std)
+            }
+        }
         list.distinct().sorted()
     }
 
@@ -1235,29 +1070,27 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             .setJpegQuality(100)
             
         try {
-            if (!useSeamlessZoom && !isFrontCamera) {
-                val targetId = selectedLens?.physicalId
-                if (targetId != null) {
-                    androidx.camera.camera2.interop.Camera2Interop.Extender(builder)
-                        .setPhysicalCameraId(targetId)
-                }
-            }
-            
-            val manager = context.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
             val activeCamId = if (isFrontCamera) {
-                frontCamIdStr ?: "1"
+                frontCamIdStr
             } else {
-                selectedLens?.physicalId ?: manager.cameraIdList.firstOrNull { id ->
+                defaultBackId ?: manager.cameraIdList.firstOrNull { id ->
                     try {
                         val chars = manager.getCameraCharacteristics(id)
                         chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
                     } catch (e: Exception) { false }
-                } ?: "0"
+                }
             }
-            
-            val characteristics = manager.getCameraCharacteristics(activeCamId)
-            val map = characteristics.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val sizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)
+
+            val characteristics = activeCamId?.let { manager.getCameraCharacteristics(it) }
+            val map = characteristics?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val baseSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+            val maxResSizes = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                characteristics?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                    ?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+            } else {
+                emptyList()
+            }
+            val sizes = (baseSizes + maxResSizes).takeIf { it.isNotEmpty() }
             
             val targetMp = (parseMegapixels(selectedMegapixels) ?: 12f)
                 .let { if (lightCapture) minOf(it, 12f) else it }
@@ -1425,7 +1258,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         }
         while (isDocumentMode && !showDocumentReview && !isSettingsMode) {
             // frame piccolo (320px) letto dalla GPU: niente screenshot a piena risoluzione sul main thread
-            val bmp = previewViewInstance?.grabSmallBitmap(320)
+            val bmp = previewViewInstance?.grabSmallBitmap(480)
             if (bmp != null) {
                 detectedDocQuad = try {
                     withContext(Dispatchers.Default) {
@@ -1443,37 +1276,39 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     }
 
     // Live QR / Barcode Scanning loop (ML Kit)
-    // Alterna due risoluzioni di frame (più nitido a 1280, più veloce a 960) e logga l'esito.
+    // Alterna risoluzioni diverse; se la TextureView restituisce un frame nero o nullo usa PreviewView.bitmap.
+    // I bitmap NON vengono riciclati a mano: ML Kit può ancora leggerli (se la coroutine viene annullata
+    // durante la scansione, riciclarli causava un crash nativo).
     LaunchedEffect(isQrMode, qrActiveResult, isSettingsMode) {
         if (!isQrMode || qrActiveResult != null || isSettingsMode) return@LaunchedEffect
-        val sides = intArrayOf(1280, 960)
+        val sides = intArrayOf(1280, 960, 1600)
         var attempt = 0
         while (isQrMode && qrActiveResult == null && !isSettingsMode) {
             val side = sides[attempt % sides.size]
             attempt++
-            val bmp = previewViewInstance?.grabSmallBitmap(side)
-            if (bmp == null) {
-                Log.w("CameraScreen", "QR: nessun frame dalla preview (view=${previewViewInstance != null})")
-            } else {
+            var bmp = previewViewInstance?.grabSmallBitmap(side)
+            if (bmp == null || bmp.isMostlyBlank()) {
+                if (attempt % 25 == 1) Log.w("CameraScreen", "QR: frame TextureView vuoto, uso PreviewView.bitmap (view=${previewViewInstance != null})")
+                bmp = try { previewViewInstance?.bitmap } catch (_: Throwable) { null }
+            }
+            if (bmp != null && !bmp.isMostlyBlank()) {
                 val res = try {
                     qrEngine.scanBitmap(bmp)
                 } catch (e: kotlin.coroutines.cancellation.CancellationException) {
-                    bmp.recycle()
                     throw e
                 } catch (t: Throwable) {
                     Log.e("CameraScreen", "scan QR fallita", t)
                     null
                 }
-                bmp.recycle()
                 if (res != null) {
                     Log.i("CameraScreen", "QR riconosciuto a ${side}px: ${res.formatLabel}")
                     qrActiveResult = res
                     qrHistory = (listOf(res) + qrHistory.filterNot { it.rawValue == res.rawValue }).take(15)
-                    modeHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    try { modeHaptic.performHapticFeedback(HapticFeedbackType.LongPress) } catch (_: Throwable) {}
                     break
                 }
             }
-            kotlinx.coroutines.delay(120)
+            kotlinx.coroutines.delay(150)
         }
     }
 
@@ -1495,7 +1330,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     
     var isFirstLensLoad by remember { mutableStateOf(true) }
     LaunchedEffect(selectedCameraIndex, lensList, isFrontCamera) {
-        if (isFrontCamera) return@LaunchedEffect
+        if (isFrontCamera || lensList.isEmpty() || !isInitialLensSelected) return@LaunchedEffect
         if (isFirstLensLoad) {
             isFirstLensLoad = false
             return@LaunchedEffect
@@ -1625,21 +1460,15 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         !isLockMode && !isDocumentMode && !isQrMode && !is360Mode
     val photoExtensionMode = if (USE_VENDOR_EXTENSIONS && isPlainPhoto) EXT_AUTO else EXT_NONE
 
-    LaunchedEffect(isVideoMode, isTimelapseMode, isSlowMoMode, isLockMode, lifecycleOwner, videoCapture, imageCapture, actualCameraKey, lensKey, isConcurrentSupported, useSoftwareEis, photoExtensionMode) {
+    LaunchedEffect(cameraProvider, isVideoMode, isTimelapseMode, isSlowMoMode, isLockMode, lifecycleOwner, videoCapture, imageCapture, actualCameraKey, lensKey, isConcurrentSupported, useSoftwareEis, photoExtensionMode) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             return@LaunchedEffect
         }
         if (isCapturing) {
             return@LaunchedEffect
         }
-        val cameraProvider = suspendCoroutine<ProcessCameraProvider> { continuation ->
-            ProcessCameraProvider.getInstance(context).also { future ->
-                future.addListener({
-                    continuation.resume(future.get())
-                }, ContextCompat.getMainExecutor(context))
-            }
-        }
-        
+        val cameraProvider = cameraProvider ?: return@LaunchedEffect
+
         // If concurrently bound to the current camera key, avoid re-binding on mode switch to prevent flicker
         val softEisEffect = if (useSoftwareEis) gyroEffect else null
         val extensionsManager = if (photoExtensionMode != EXT_NONE) awaitExtensionsManager(context, cameraProvider) else null
@@ -1652,88 +1481,17 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         try {
             freezeFrame.capture(previewViewInstance) // ultimo frame a schermo durante il rebind
             cameraProvider.unbindAll()
-            
-            // Query available physical back cameras
-            val foundBackCameras = cameraProvider.availableCameraInfos.filter {
-                it.lensFacing == CameraSelector.LENS_FACING_BACK
-            }
-            
-            // Identify the primary logical back camera (usually ID "0")
-            val mainCameraInfo = foundBackCameras.firstOrNull { cameraInfo ->
-                try {
-                    androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo).cameraId == "0"
-                } catch (e: Exception) {
-                    false
-                }
-            } ?: foundBackCameras.getOrNull(0)
-            
-            // Query available physical back cameras under the main logical back camera
-            val physicalIds = try {
-                val manager = context.getSystemService(android.content.Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-                val allBackIds = manager.cameraIdList.filter { id ->
-                    try {
-                        val chars = manager.getCameraCharacteristics(id)
-                        chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == android.hardware.camera2.CameraMetadata.LENS_FACING_BACK
-                    } catch (e: Exception) {
-                        false
-                    }
-                }
-                val allPhysicalIds = mutableSetOf<String>()
-                allBackIds.forEach { id ->
-                    try {
-                        val chars = manager.getCameraCharacteristics(id)
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                            allPhysicalIds.addAll(chars.physicalCameraIds)
-                        }
-                    } catch (e: Exception) { }
-                    allPhysicalIds.add(id) // Also treat independent logical back camera IDs as lenses
-                }
-                
-                val rawIds = allPhysicalIds.toList()
-                if (rawIds.size > 1) {
-                    rawIds.sortedBy { id ->
-                        try {
-                            val physChars = manager.getCameraCharacteristics(id)
-                            val fLengths = physChars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                            fLengths?.firstOrNull() ?: 4.0f
-                        } catch (e: Exception) {
-                            4.0f
-                        }
-                    }
-                } else {
-                    rawIds
-                }
-            } catch (e: Exception) {
-                emptyList<String>()
-            }
-            
-            // Sort foundBackCameras by focal length so index 0 = UW, 1 = W, 2 = T
-            val sortedBackCameras = if (foundBackCameras.size > 1) {
-                foundBackCameras.sortedBy { cameraInfo ->
-                    try {
-                        val camera2Info = androidx.camera.camera2.interop.Camera2CameraInfo.from(cameraInfo)
-                        val focalLengths = camera2Info.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                        focalLengths?.firstOrNull() ?: 4.0f
-                    } catch (e: Exception) {
-                        4.0f
-                    }
-                }
-            } else {
-                foundBackCameras
-            }
-            
-            backCameras = sortedBackCameras
-            
-            if (physicalCameraIdsList != physicalIds) {
-                physicalCameraIdsList = physicalIds
-            }
-            
+
             val selectedCameraInfo = if (isFrontCamera) {
                 cameraProvider.availableCameraInfos.firstOrNull {
                     it.lensFacing == CameraSelector.LENS_FACING_FRONT
                 }
             } else {
-                mainCameraInfo ?: sortedBackCameras.firstOrNull()
+                defaultBackId?.let { defId ->
+                    backCameras.firstOrNull {
+                        runCatching { Camera2CameraInfo.from(it).cameraId == defId }.getOrDefault(false)
+                    }
+                } ?: backCameras.firstOrNull()
             }
             
             val cameraSelector = if (selectedCameraInfo != null) {
@@ -1883,31 +1641,17 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         }
         
         val displayCamerasCount = cameraLabelsAndZooms.size
-        val effectiveZoom = if (kotlin.math.abs(zoomRatio - targetZoomRatio) > 0.05f) targetZoomRatio else zoomRatio
-        val targetIdx = when {
-            effectiveZoom < 0.9f -> {
-                val uwIdx = cameraLabelsAndZooms.indexOfFirst { it.second < 0.9f || it.first.startsWith("UW", ignoreCase = true) }
-                if (uwIdx >= 0) uwIdx else 0
-            }
-            effectiveZoom < 2.8f -> {
-                val wIdx = cameraLabelsAndZooms.indexOfFirst { (it.second >= 0.9f && it.second < 2.5f) || it.first.startsWith("W", ignoreCase = true) }
-                if (wIdx >= 0) wIdx else 0
-            }
-            else -> {
-                val teleIdx = cameraLabelsAndZooms.indexOfLast { it.second >= 2.5f && it.second <= effectiveZoom }
-                if (teleIdx >= 0) {
-                    teleIdx
-                } else {
-                    val highestTele = cameraLabelsAndZooms.indexOfLast { it.second >= 2.5f }
-                    if (highestTele >= 0) {
-                        highestTele
-                    } else {
-                        val wIdx = cameraLabelsAndZooms.indexOfFirst { (it.second >= 0.9f && it.second < 2.5f) || it.first.startsWith("W", ignoreCase = true) }
-                        if (wIdx >= 0) wIdx else 0
-                    }
-                }
-            }
-        }.coerceAtLeast(0)
+        if (displayCamerasCount == 0) return@LaunchedEffect
+        val effectiveZoom = if (abs(zoomRatio - targetZoomRatio) > 0.05f) targetZoomRatio else zoomRatio
+        val currentBase = cameraLabelsAndZooms.getOrNull(selectedCameraIndex)?.second
+        if (currentBase != null && abs(currentBase - effectiveZoom) < 0.05f) {
+            return@LaunchedEffect
+        }
+        val targetIdx = cameraLabelsAndZooms.indices
+            .filter { cameraLabelsAndZooms[it].second <= effectiveZoom + 0.08f }
+            .maxByOrNull { cameraLabelsAndZooms[it].second }
+            ?: cameraLabelsAndZooms.indices.minByOrNull { abs(cameraLabelsAndZooms[it].second - effectiveZoom) }
+            ?: 0
 
         val clampedIdx = targetIdx.coerceIn(0, displayCamerasCount - 1)
         if (selectedCameraIndex != clampedIdx) {
@@ -1949,8 +1693,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     } catch (t: Throwable) {
                         Log.e("CameraScreen", "scan QR (scatto) fallita", t)
                         null
-                    } finally {
-                        bmp?.recycle()
                     }
                     if (res != null) {
                         qrActiveResult = res
@@ -2281,17 +2023,13 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             val z = if (isFrontCamera) zRaw.coerceAtMost(2f) else zRaw
             gyroHolder.zoom = z
             try {
-                val cameraZoomState = camera?.cameraInfo?.zoomState?.value
-                val maxNative = cameraZoomState?.maxZoomRatio ?: 1.0f
-                val minNative = cameraZoomState?.minZoomRatio ?: 0.6f
-                val physLens = if (!isFrontCamera && !useSeamlessZoom) selectedLens?.takeIf { it.physicalId != null } else null
-                if (physLens != null) {
-                    val base = physLens.baseZoom.coerceAtLeast(0.1f)
-                    val nativeZoom = (z / base).coerceIn(1.0f, maxNative.coerceAtLeast(1.0f))
-                    camera?.cameraControl?.setZoomRatio(nativeZoom)
-                } else if (maxNative > 1.05f) {
+                val cam = camera
+                if (cam != null) {
+                    val cameraZoomState = cam.cameraInfo.zoomState.value
+                    val minNative = cameraZoomState?.minZoomRatio ?: 1f
+                    val maxNative = (cameraZoomState?.maxZoomRatio ?: z).coerceAtLeast(minNative)
                     val nativeZoom = z.coerceIn(minNative, maxNative)
-                    camera?.cameraControl?.setZoomRatio(nativeZoom)
+                    cam.cameraControl.setZoomRatio(nativeZoom)
                 }
             } catch (e: Exception) {
                 Log.e("CameraScreen", "Error setting zoom natively", e)
@@ -4310,21 +4048,14 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     } else if (cameraLabelsAndZooms.isNotEmpty()) {
                         cameraLabelsAndZooms
                     } else {
-                        listOf("UW" to 0.6f, "W" to 1.0f, "T" to 3.0f)
+                        listOf("W" to 1.0f)
                     }
                     val currentSelectedIdx = if (isFrontCamera) {
                         if (zoomRatio >= 1.75f) 1 else 0
+                    } else if (cameraLabelsAndZooms.isNotEmpty()) {
+                        selectedCameraIndex.coerceIn(0, (lensPills.size - 1).coerceAtLeast(0))
                     } else {
-                        lensPills.indexOfFirst { (label, _) ->
-                            val pillIdx = lensPills.indexOfFirst { it.first == label }
-                            if (cameraLabelsAndZooms.isNotEmpty()) {
-                                selectedCameraIndex == pillIdx
-                            } else {
-                                (label.startsWith("UW") && zoomRatio < 0.9f) ||
-                                (label.startsWith("W") && zoomRatio >= 0.9f && zoomRatio < 2.5f) ||
-                                ((label.startsWith("T") || label.startsWith("T+")) && zoomRatio >= 2.5f)
-                            }
-                        }
+                        0
                     }
 
                     SceneFramingStatus(controller = sceneFraming, modifier = Modifier.padding(bottom = 4.dp))
@@ -4339,6 +4070,15 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 selectedCameraIndex = idx
                             }
                             targetZoomRatio = targetZoom
+                            val cam = camera
+                            if (cam != null) {
+                                val zs = cam.cameraInfo.zoomState.value
+                                val target = targetZoom.coerceIn(
+                                    zs?.minZoomRatio ?: 1f,
+                                    zs?.maxZoomRatio ?: targetZoom
+                                )
+                                cam.cameraControl.setZoomRatio(target)
+                            }
                         },
                         onZoom15x = { targetZoomRatio = 15f },
                         onZoom50x = { targetZoomRatio = 50f },
@@ -5594,11 +5334,20 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 } else {
                     trans("Front Normal (1.0x)", "Frontale Normale (1.0x)", "Avant normale (1.0x)", "Frontkamera Normal (1.0x)", "Frontal normal (1.0x)", "Фронтальная (1.0x)")
                 }
-            } else when {
-                targetZoomRatio < 0.9f -> trans("Ultra-Wide (0.6x)", "Ultra-Grandangolo (0.6x)", "Ultra grand-angle (0.6x)", "Ultra-Weitwinkel (0.6x)", "Ultra gran angular (0.6x)", "Ультраширокоугольный (0.6x)")
-                targetZoomRatio in 0.9f..2.4f -> trans("Main Wide (1.0x)", "Grandangolo Principale (1.0x)", "Grand-angle principal (1.0x)", "Haupt-Weitwinkel (1.0x)", "Gran angular principal (1.0x)", "Основной широкоугольный (1.0x)")
-                targetZoomRatio in 2.4f..4.9f -> trans("Optical Telephoto (3.0x)", "Teleobiettivo Ottico (3.0x)", "Téléobjectif optique (3.0x)", "Optisches Teleobjektiv (3.0x)", "Teleobjetivo óptico (3.0x)", "Оптический телеобъектив (3.0x)")
-                else -> trans("Digital Super Zoom", "Super Zoom Digitale", "Super zoom numérique", "Digitaler Super-Zoom", "Súper zoom digital", "Цифровой супер зум") + " (${String.format(java.util.Locale.US, "%.1f", targetZoomRatio)}x)"
+            } else {
+                val fmt = String.format(java.util.Locale.US, "%.1f", targetZoomRatio)
+                val matchedLabel = lensList.lastOrNull { targetZoomRatio >= it.baseZoom - 0.05f }?.label
+                when (matchedLabel) {
+                    "UW" -> trans("Ultra-Wide (${fmt}x)", "Ultra-Grandangolo (${fmt}x)", "Ultra grand-angle (${fmt}x)", "Ultra-Weitwinkel (${fmt}x)", "Ultra gran angular (${fmt}x)", "Ультраширокоугольный (${fmt}x)")
+                    "M" -> trans("Macro (${fmt}x)", "Macro (${fmt}x)", "Macro (${fmt}x)", "Makro (${fmt}x)", "Macro (${fmt}x)", "Макро (${fmt}x)")
+                    "W" -> trans("Main Wide (${fmt}x)", "Grandangolo Principale (${fmt}x)", "Grand-angle principal (${fmt}x)", "Haupt-Weitwinkel (${fmt}x)", "Gran angular principal (${fmt}x)", "Основной широкоугольный (${fmt}x)")
+                    "T", "T+" -> if (targetZoomRatio <= (lensList.maxOfOrNull { it.baseZoom } ?: targetZoomRatio) + 0.5f) {
+                        trans("Optical Telephoto (${fmt}x)", "Teleobiettivo Ottico (${fmt}x)", "Téléobjectif optique (${fmt}x)", "Optisches Teleobjektiv (${fmt}x)", "Teleobjetivo óptico (${fmt}x)", "Оптический телеобъектив (${fmt}x)")
+                    } else {
+                        trans("Digital Super Zoom", "Super Zoom Digitale", "Super zoom numérique", "Digitaler Super-Zoom", "Súper zoom digital", "Цифровой супер зум") + " (${fmt}x)"
+                    }
+                    else -> trans("Zoom (${fmt}x)", "Zoom (${fmt}x)", "Zoom (${fmt}x)", "Zoom (${fmt}x)", "Zoom (${fmt}x)", "Зум (${fmt}x)")
+                }
             },
             selectedLanguage = selectedLanguage,
             isLevelVisible = isLevelBannerActive,
@@ -7669,7 +7418,7 @@ private fun highQualityScaleBitmap(source: Bitmap, targetWidth: Int, targetHeigh
         val dstRect = android.graphics.Rect(0, 0, targetWidth, targetHeight)
         canvas.drawBitmap(source, srcRect, dstRect, paint)
         output
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
         Bitmap.createScaledBitmap(source, targetWidth, targetHeight, true)
     }
 }
@@ -7726,17 +7475,15 @@ private suspend fun resizeBitmapToMegapixels(bitmap: Bitmap, megapixelString: St
         val targetMp = parseMegapixels(megapixelString) ?: 12f
         val currentPixelCount = bitmap.width.toLong() * bitmap.height.toLong()
         val targetPixelCount = (targetMp * 1_000_000).toLong()
-        // non si inventano pixel: se il target supera ciò che il sensore ha catturato, resta com'è
-        if (targetPixelCount > currentPixelCount) return@withContext bitmap
-        
+
         if (Math.abs(currentPixelCount - targetPixelCount) < targetPixelCount * 0.05) {
             return@withContext bitmap
         }
-        
+
         val aspectRatio = bitmap.width.toFloat() / bitmap.height
-        val targetHeight = Math.sqrt(targetPixelCount / aspectRatio.toDouble()).toInt()
-        val targetWidth = (targetHeight * aspectRatio).toInt()
-        
+        val targetHeight = Math.sqrt(targetPixelCount / aspectRatio.toDouble()).toInt().coerceAtLeast(1)
+        val targetWidth = (targetHeight * aspectRatio).toInt().coerceAtLeast(1)
+
         highQualityScaleBitmap(bitmap, targetWidth, targetHeight)
     } catch (e: Throwable) {
         Log.e("CameraScreen", "Failed to scale bitmap to target megapixels", e)
@@ -8065,7 +7812,7 @@ suspend fun processAIEnhancement(
 @Composable
 fun ModernZoomSliderBar(
     zoomRatio: Float,
-    minZoomRatio: Float = 0.6f,
+    minZoomRatio: Float = 1f,
     maxZoomRatio: Float = 50f,
     accentColor: Color,
     onZoomChange: (Float) -> Unit,
@@ -8073,7 +7820,7 @@ fun ModernZoomSliderBar(
     modifier: Modifier = Modifier
 ) {
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val minZoom = minZoomRatio.coerceAtLeast(0.5f)
+    val minZoom = minZoomRatio.coerceAtLeast(0.2f)
     val maxZoom = maxZoomRatio.coerceAtLeast(minZoom + 1f)
 
     val minLog = kotlin.math.ln(minZoom.toDouble())
@@ -8287,12 +8034,14 @@ fun BottomCardLensAndPresetRow(
                     selectedIndex = currentSelectedIdx,
                     onSelect = { idx -> onSelectLens(idx, lensPills[idx].second) },
                     pillColor = if (isProMode) ProBrass else accentColor.copy(alpha = 0.90f),
-                    itemWidth = 44.dp,
+                    itemWidth = if (lensPills.any { it.first.length > 3 }) 54.dp else 44.dp,
                     itemHeight = 34.dp,
                     cornerRadius = if (isProMode) 8.dp else 10.dp
                 ) { idx, isSelected ->
                     Text(
                         text = lensPills[idx].first,
+                        maxLines = 1,
+                        softWrap = false,
                         color = if (isSelected) Color.Black else Color.White,
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.Bold,
@@ -8508,7 +8257,7 @@ fun ZoomWheel(
     maxZoomRatio: Float,
     onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    minZoomRatio: Float = 0.6f,
+    minZoomRatio: Float = 1f,
     accentColor: Color = Color(0xFFFFD54F),
     onDraggingChange: ((Boolean) -> Unit)? = null
 ) {
@@ -8704,7 +8453,7 @@ fun LiquidGlassZoomSlider(
     maxZoomRatio: Float,
     onZoomChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    minZoomRatio: Float = 0.6f,
+    minZoomRatio: Float = 1f,
     visualStyleEffect: String = "liquid_glass",
     accentColor: Color = Color(0xFFFFD54F),
     onDraggingChange: ((Boolean) -> Unit)? = null
@@ -11158,7 +10907,7 @@ private fun SettingsPanel(
                             color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            "cameraXP • V 5.1",
+                            "cameraXP • V 5.1.1",
                             color = accentColor.copy(alpha = 0.75f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -11209,7 +10958,7 @@ private fun SettingsPanel(
                                 trans("What's new", "Novità", "Nouveautés", "Neuigkeiten", "Novedades", "Что нового"),
                                 color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold
                             )
-                            Text("V 5.1", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                            Text("V 5.1.1", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
                         }
                         Icon(
                             Icons.Default.KeyboardArrowDown, null,
@@ -11413,7 +11162,9 @@ private fun SettingsPanel(
                     ) {
                         cameraLabelsAndZooms.forEachIndexed { i, pair ->
                             val active = selectedCameraIndex == i
-                            val name = when (pair.first) {
+                            val rawLabel = pair.first.substringBefore(" ")
+                            val name = when (rawLabel) {
+                                "M" -> "Macro"
                                 "UW" -> "Ultra Wide"
                                 "W" -> "Wide"
                                 "T" -> "Telephoto"
@@ -11657,7 +11408,7 @@ private fun SettingsPanel(
                     )
 
                     Text(
-                        "cameraXP by pedrotech33 · V 5.1",
+                        "cameraXP by pedrotech33 · V 5.1.1",
                         color = if (isChristmasTheme) ChristmasIceWhite.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.3f),
                         fontSize = 11.sp, letterSpacing = 1.sp,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
@@ -11890,7 +11641,7 @@ private fun UpdatesFullBleedAccordion(
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.cameraxp_update_card),
-                        contentDescription = "cameraXP v5.1",
+                        contentDescription = "cameraXP v5.1.1",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -13192,7 +12943,7 @@ fun WhatsNewDialog(
                         }
                     }
 
-                    // V 5.1 Pages
+                    // V 5.1.1 Pages
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -13202,25 +12953,25 @@ fun WhatsNewDialog(
                             when (page) {
                                 0 -> WhatsNewPageV51(accentColor = accentColor, trans = trans)
                                 1 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1",
+                                    eyebrow = "NEW IN V5.1.1",
                                     headline = "Scan & Explore",
                                     indices = listOf(0, 1),
                                     accentColor = accentColor
                                 )
                                 2 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1",
+                                    eyebrow = "NEW IN V5.1.1",
                                     headline = "Gallery & Smart Camera",
                                     indices = listOf(2, 3, 4, 5),
                                     accentColor = accentColor
                                 )
                                 3 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1",
+                                    eyebrow = "NEW IN V5.1.1",
                                     headline = "Updates & Theme",
                                     indices = listOf(6, 7, 8),
                                     accentColor = accentColor
                                 )
                                 else -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1",
+                                    eyebrow = "NEW IN V5.1.1",
                                     headline = "Platform & Performance",
                                     indices = listOf(9, 10),
                                     accentColor = accentColor
@@ -13337,7 +13088,7 @@ private fun whatsNewV51Items(): List<WhatsNewV51Item> = listOf(
     WhatsNewV51Item(Icons.Default.TabletAndroid, "Tablet & Foldable",     "NEW",      "Adaptive layout for large screens and foldable devices — dual-pane viewfinder included.")
 )
 
-// ─── V5.1 Detail Pages ───────────────────────────────────────────────────────
+// ─── V5.1.1 Detail Pages ─────────────────────────────────────────────────────
 
 @Composable
 private fun WhatsNewPageV51Detail(
@@ -13422,12 +13173,12 @@ private fun WhatsNewPageV51(
             ) {
                 Icon(Icons.Default.AutoAwesome, null, tint = accentColor, modifier = Modifier.size(14.dp))
                 Text("cameraXP", color = Color.White, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
-                Text("V 5.1", color = accentColor, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold))
+                Text("V 5.1.1", color = accentColor, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold))
             }
         }
 
         Text(
-            text = "What's new\nin V 5.1",
+            text = "What's new\nin V 5.1.1",
             color = Color.White,
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold, lineHeight = 32.sp)
         )

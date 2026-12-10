@@ -61,6 +61,20 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/** True se il frame è (quasi) tutto nero: succede quando la TextureView non ha ancora un'immagine valida. */
+fun Bitmap.isMostlyBlank(): Boolean {
+    if (isRecycled || width < 8 || height < 8) return true
+    var bright = 0
+    for (i in 0 until 64) {
+        val x = (width * ((i % 8) + 0.5f) / 8f).toInt().coerceIn(0, width - 1)
+        val y = (height * ((i / 8) + 0.5f) / 8f).toInt().coerceIn(0, height - 1)
+        val p = getPixel(x, y)
+        val l = ((p shr 16) and 255) + ((p shr 8) and 255) + (p and 255)
+        if (l > 24) bright++
+    }
+    return bright < 3
+}
+
 /**
  * Frame della preview gia' ridotto dalla GPU (TextureView.getBitmap(w, h)): molto piu' leggero di
  * PreviewView.bitmap (screenshot a piena risoluzione + copia). Chiamare dal main thread.
@@ -98,6 +112,8 @@ object DocumentQuadDetector {
      */
     fun detectQuad(bitmap: Bitmap): DocumentQuad? {
         if (bitmap.isRecycled || bitmap.width < 32 || bitmap.height < 32) return null
+        // OpenCV (contorni + quadrilatero): molto più affidabile. Se non è disponibile resta il vecchio metodo.
+        if (CvDocScanner.isReady()) return CvDocScanner.detect(bitmap, 480)
         val targetMax = 140
         val scale = (targetMax.toFloat() / max(bitmap.width, bitmap.height)).coerceAtMost(1f)
         val w = (bitmap.width * scale).roundToInt().coerceAtLeast(24)
@@ -232,6 +248,9 @@ object DocumentQuadDetector {
      * Le coordinate normalizzate restano valide anche dopo il ridimensionamento.
      */
     fun detectStillQuad(bitmap: Bitmap): DocumentQuad? {
+        if (CvDocScanner.isReady()) {
+            return CvDocScanner.detect(bitmap, 720)?.takeIf { isPlausibleQuad(it) }
+        }
         val maxSide = 900f
         val s = min(1f, maxSide / max(bitmap.width, bitmap.height).toFloat())
         val small = if (s < 1f) {
@@ -270,6 +289,9 @@ object DocumentQuadDetector {
      */
     fun warpAndCrop(bitmap: Bitmap, previewQuad: DocumentQuad?): Bitmap {
         val quad = previewQuad ?: detectQuad(bitmap)
+        if (quad != null) {
+            CvDocScanner.warp(bitmap, quad)?.let { return it }   // prospettiva corretta con OpenCV
+        }
         if (quad == null) {
             // Gentle centered document crop if background contrast was low
             val marginX = (bitmap.width * 0.06f).roundToInt()

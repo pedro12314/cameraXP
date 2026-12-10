@@ -550,7 +550,8 @@ private fun QrResultCard(
         modifier = Modifier
             .fillMaxWidth()
             .widthIn(max = 360.dp)
-            .liquidGlass(shape = cardShape, hazeState = hazeState, tint = Color(0xCC111319))
+            .clip(cardShape)
+            .background(Color(0xF2111319))
             .border(1.2.dp, Color(0xFF34D399).copy(alpha = 0.65f), cardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)

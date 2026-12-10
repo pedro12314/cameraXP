@@ -1,19 +1,31 @@
 package com.example.ui.camera
 
 /*
- * PhotoEditEngine.kt - motore dell'editor foto della galleria.
- * Nessuna dipendenza nuova. Tutto in un solo passaggio a strisce, in parallelo (come PhotoPostProcessor),
- * quindi e' veloce sia in anteprima (~1280 px) sia in salvataggio (fino a 4096 px).
+ * PhotoEditEngine.kt - motore dell'editor foto (versione ottimizzata per dispositivi di fascia bassa).
+ *
+ * Cosa e' cambiato rispetto alla versione precedente:
+ *  - EditPerf: profilo prestazioni in base alla RAM/CPU del telefono (risoluzione bozza, anteprima e salvataggio).
+ *  - EditSession: tiene in cache pixel e luminosita' della foto e riusa 3 bitmap di uscita -> zero allocazioni
+ *    per fotogramma (prima ogni movimento dello slider creava 2 bitmap nuove + getPixels).
+ *  - Tabelle (LUT) per ombre/luci/contrasto e vignettatura invece di calcoli per pixel; piano di luminosita'
+ *    precalcolato per nitidezza/chiarezza/rumore; clamp inline.
+ *  - Il percorso di salvataggio resta "a strisce" (poca RAM) e libera la memoria appena possibile.
  */
 
+import android.app.ActivityManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
@@ -21,6 +33,23 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+/** Profilo prestazioni: lati lunghi (px) di bozza, anteprima finale e copia salvata. */
+class EditPerf(val tier: Int, val draftSide: Int, val fineSide: Int, val exportSide: Int, val idleMs: Long) {
+    companion object {
+        fun forDevice(context: Context): EditPerf {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mem = am?.memoryClass ?: 128
+            val cores = Runtime.getRuntime().availableProcessors()
+            val lowRam = am?.isLowRamDevice == true
+            return when {
+                lowRam || mem < 192 || (cores <= 4 && mem < 256) -> EditPerf(0, 400, 800, 2560, 160L)
+                mem >= 384 && cores >= 8 -> EditPerf(2, 720, 1400, 4096, 90L)
+                else -> EditPerf(1, 560, 1080, 3200, 120L)
+            }
+        }
+    }
+}
 
 /** Tutti i valori -1..1 (0 = nessuna modifica), salvo dove indicato. */
 data class EditState(
@@ -117,7 +146,6 @@ object PhotoEditEngine {
         val th = Math.toRadians(abs(st.straighten).toDouble())
         val c = kotlin.math.cos(th).toFloat()
         val s = kotlin.math.sin(th).toFloat()
-        // rettangolo piu' grande con rapporto "a" che sta dentro l'immagine ruotata (niente bordi neri)
         val cw = min(w / (c + s / a), h / (s + c / a))
         val ch = cw / a
         val out = Bitmap.createBitmap(max(1, cw.roundToInt()), max(1, ch.roundToInt()), Bitmap.Config.ARGB_8888)
@@ -126,145 +154,42 @@ object PhotoEditEngine {
         cv.rotate(st.straighten)
         cv.translate(-w / 2f, -h / 2f)
         cv.drawBitmap(b, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+        if (b !== src) b.recycle()   // bitmap intermedio non piu' necessario
         return out
     }
 
-    private fun noTonal(e: EditState) =
+    internal fun noTonal(e: EditState) =
         abs(e.exposure) + abs(e.contrast) + abs(e.highlights) + abs(e.shadows) + abs(e.saturation) +
             abs(e.vibrance) + abs(e.warmth) + abs(e.tint) + e.fade + e.sharpness + e.clarity +
             e.denoise + abs(e.vignette) < 0.002f
 
-    /** Applica geometria + tono/colore/dettagli. Annullabile (cancellazione della coroutine). */
+    /** Geometria + tono su una bitmap (miniature filtri, salvataggio). Usa poca RAM: lavora a strisce. */
     suspend fun render(src: Bitmap, st: EditState): Bitmap = withContext(Dispatchers.Default) {
         val geo = geometry(src, st)
         val e = st.effective()
-        if (noTonal(e)) geo else process(geo, e)
+        if (noTonal(e)) geo else processBitmap(geo, e)
     }
 
-    private fun lumaOf(p: Int): Float =
-        (0.299f * ((p shr 16) and 255) + 0.587f * ((p shr 8) and 255) + 0.114f * (p and 255)) / 255f
-
-    private fun smooth(a: Float, b: Float, x: Float): Float {
-        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
-    }
-
-    private suspend fun process(src: Bitmap, e: EditState): Bitmap = coroutineScope {
+    private suspend fun processBitmap(src: Bitmap, e: EditState): Bitmap = coroutineScope {
         val w = src.width
         val h = src.height
-        val long = max(w, h)
-        val r1 = max(1, long / 1600)
-        val r2 = max(3, long / 360)
-        val pad = max(r1, r2)
-        val needDetail = e.sharpness > 0f || e.clarity > 0f || e.denoise > 0f
+        val p = TonalParams(e, w, h)
+        val pad = if (p.needDetail) max(p.r1, p.r2) else 0
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-
-        val gExp = 2f.pow(e.exposure * 1.1f).pow(0.65f)
-        val rGain = gExp * (1f + 0.20f * e.warmth) * (1f + 0.05f * e.tint)
-        val bGain = gExp * (1f - 0.20f * e.warmth) * (1f + 0.05f * e.tint)
-        val gGain = gExp * (1f - 0.14f * e.tint)
-
         val chunk = 64
         var y0 = 0
         while (y0 < h) {
             val cy0 = y0
             launch {
+                val job = coroutineContext.job
                 val cy1 = min(h, cy0 + chunk)
                 val ry0 = max(0, cy0 - pad)
                 val ry1 = min(h, cy1 + pad)
                 val inBuf = IntArray((ry1 - ry0) * w)
                 src.getPixels(inBuf, 0, w, 0, ry0, w, ry1 - ry0)
+                val luma = if (p.needDetail) ByteArray(inBuf.size).also { buildLuma(inBuf, it) } else null
                 val outBuf = IntArray((cy1 - cy0) * w)
-
-                for (y in cy0 until cy1) {
-                    ensureActive()
-                    val row = (y - ry0) * w
-                    val u1 = (max(0, y - r1) - ry0) * w
-                    val d1 = (min(h - 1, y + r1) - ry0) * w
-                    val u2 = (max(0, y - r2) - ry0) * w
-                    val d2 = (min(h - 1, y + r2) - ry0) * w
-                    val dy = (y - h / 2f) / (h / 2f)
-
-                    for (x in 0 until w) {
-                        val p = inBuf[row + x]
-                        var r = ((p shr 16) and 255) / 255f
-                        var g = ((p shr 8) and 255) / 255f
-                        var b = (p and 255) / 255f
-
-                        // 1) dettaglio: nitidezza / micro-contrasto / riduzione rumore
-                        if (needDetail) {
-                            val lum = 0.299f * r + 0.587f * g + 0.114f * b
-                            val nb = (lumaOf(inBuf[row + max(0, x - r1)]) + lumaOf(inBuf[row + min(w - 1, x + r1)]) +
-                                lumaOf(inBuf[u1 + x]) + lumaOf(inBuf[d1 + x])) * 0.25f
-                            val det = lum - nb
-                            var dY = 0f
-                            if (e.denoise > 0f && abs(det) < 0.035f) dY -= det * e.denoise * 0.9f
-                            if (e.sharpness > 0f) dY += (det * e.sharpness * 1.6f).coerceIn(-0.14f, 0.14f)
-                            if (e.clarity > 0f) {
-                                val nb2 = (lumaOf(inBuf[row + max(0, x - r2)]) + lumaOf(inBuf[row + min(w - 1, x + r2)]) +
-                                    lumaOf(inBuf[u2 + x]) + lumaOf(inBuf[d2 + x])) * 0.25f
-                                dY += ((lum - nb2) * e.clarity * 0.9f * (4f * lum * (1f - lum))).coerceIn(-0.12f, 0.12f)
-                            }
-                            r += dY; g += dY; b += dY
-                        }
-
-                        // 2) esposizione + bilanciamento del bianco
-                        r = (r * rGain).coerceIn(0f, 1f)
-                        g = (g * gGain).coerceIn(0f, 1f)
-                        b = (b * bGain).coerceIn(0f, 1f)
-
-                        // 3) ombre / luci / contrasto sulla luminosita' (neri e bianchi restano ancorati)
-                        val yl = 0.299f * r + 0.587f * g + 0.114f * b
-                        var ny = yl +
-                            e.shadows * 1.2f * yl * (1f - yl) * (1f - yl) +
-                            e.highlights * 1.2f * yl * yl * (1f - yl)
-                        ny = ny.coerceIn(0f, 1f)
-                        if (e.contrast != 0f) ny += e.contrast * (ny * ny * (3f - 2f * ny) - ny) * 1.6f
-                        ny = ny.coerceIn(0f, 1f)
-                        if (yl > 0.01f) {
-                            val sc = (ny / yl).coerceIn(0.2f, 4f)
-                            r *= sc; g *= sc; b *= sc
-                        } else {
-                            val d = ny - yl
-                            r += d; g += d; b += d
-                        }
-                        val mx0 = max(r, max(g, b))
-                        if (mx0 > 1f) { r /= mx0; g /= mx0; b /= mx0 }
-
-                        // 4) saturazione + vibranza (pelle protetta)
-                        if (e.saturation != 0f || e.vibrance != 0f) {
-                            val gray = 0.299f * r + 0.587f * g + 0.114f * b
-                            val mx = max(r, max(g, b))
-                            val mn = min(r, min(g, b))
-                            val sat = if (mx > 0f) (mx - mn) / mx else 0f
-                            val skin = r > g && g > b && (r - b) > 0.06f && sat < 0.65f && r > 0.28f
-                            val k = max(0f, 1f + e.saturation + e.vibrance * (1f - sat) * (if (skin) 0.5f else 1f))
-                            r = gray + (r - gray) * k
-                            g = gray + (g - gray) * k
-                            b = gray + (b - gray) * k
-                        }
-
-                        // 5) dissolvenza (neri sollevati, look "pellicola")
-                        if (e.fade > 0f) {
-                            val f1 = 1f - 0.18f * e.fade
-                            val f2 = 0.07f * e.fade
-                            r = r * f1 + f2; g = g * f1 + f2; b = b * f1 + f2
-                        }
-
-                        // 6) vignettatura
-                        if (e.vignette != 0f) {
-                            val dx = (x - w / 2f) / (w / 2f)
-                            val dist = sqrt(dx * dx + dy * dy) / 1.4142f
-                            val m = 1f - e.vignette * 0.6f * smooth(0.35f, 1f, dist)
-                            r *= m; g *= m; b *= m
-                        }
-
-                        val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
-                        val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
-                        val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
-                        outBuf[(y - cy0) * w + x] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
-                    }
-                }
+                processRows(p, w, h, cy0, cy1, inBuf, ry0, luma, outBuf, cy0, job)
                 synchronized(out) { out.setPixels(outBuf, 0, w, 0, cy0, w, cy1 - cy0) }
             }
             y0 += chunk
@@ -315,5 +240,240 @@ object PhotoEditEngine {
             sharpness = 0.25f,
             clarity = 0.15f
         )
+    }
+}
+
+// =====================================================================================================
+//  Kernel per pixel (condiviso da EditSession e dal salvataggio)
+// =====================================================================================================
+private const val TLUT = 1023   // risoluzione tabella toni
+private const val VLUT = 511    // risoluzione tabella vignettatura
+
+@Suppress("NOTHING_TO_INLINE") private inline fun c01(v: Float): Float = if (v < 0f) 0f else if (v > 1f) 1f else v
+@Suppress("NOTHING_TO_INLINE") private inline fun clampF(v: Float, a: Float, b: Float): Float = if (v < a) a else if (v > b) b else v
+@Suppress("NOTHING_TO_INLINE") private inline fun to8(v: Float): Int { val i = (v * 255f + 0.5f).toInt(); return if (i < 0) 0 else if (i > 255) 255 else i }
+private fun smooth01(a: Float, b: Float, x: Float): Float {
+    val t = clampF((x - a) / (b - a), 0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/** Luminosita' 0..255 per ogni pixel (intera, veloce). */
+private fun buildLuma(src: IntArray, dst: ByteArray) {
+    for (i in src.indices) {
+        val p = src[i]
+        dst[i] = ((((p shr 16) and 255) * 77 + ((p shr 8) and 255) * 150 + (p and 255) * 29) shr 8).toByte()
+    }
+}
+
+/** Tutto cio' che si puo' calcolare UNA volta per fotogramma invece che per ogni pixel. */
+private class TonalParams(e: EditState, w: Int, h: Int) {
+    val sharp = e.sharpness
+    val clar = e.clarity
+    val dn = e.denoise
+    val needDetail = sharp > 0f || clar > 0f || dn > 0f
+    val r1 = max(1, max(w, h) / 1600)
+    val r2 = max(3, max(w, h) / 360)
+
+    private val gE = 2f.pow(e.exposure * 1.1f).pow(0.65f)
+    val rG = gE * (1f + 0.20f * e.warmth) * (1f + 0.05f * e.tint)
+    val gG = gE * (1f - 0.14f * e.tint)
+    val bG = gE * (1f - 0.20f * e.warmth) * (1f + 0.05f * e.tint)
+    val needGain = abs(rG - 1f) > 0.0005f || abs(gG - 1f) > 0.0005f || abs(bG - 1f) > 0.0005f
+
+    val needTone = e.shadows != 0f || e.highlights != 0f || e.contrast != 0f
+    val lutScale = FloatArray(TLUT + 1)
+    val lutAdd = FloatArray(TLUT + 1)
+
+    val sat = e.saturation
+    val vib = e.vibrance
+    val needSat = sat != 0f || vib != 0f
+    val needFade = e.fade > 0f
+    val f1 = 1f - 0.18f * e.fade
+    val f2 = 0.07f * e.fade
+
+    val needVig = e.vignette != 0f
+    val vigLut = FloatArray(VLUT + 1)
+    val dx2 = FloatArray(w)
+
+    init {
+        if (needTone) {
+            for (i in 0..TLUT) {
+                val yl = i / TLUT.toFloat()
+                var ny = c01(yl + e.shadows * 1.2f * yl * (1f - yl) * (1f - yl) + e.highlights * 1.2f * yl * yl * (1f - yl))
+                if (e.contrast != 0f) ny += e.contrast * (ny * ny * (3f - 2f * ny) - ny) * 1.6f
+                ny = c01(ny)
+                if (yl > 0.01f) { lutScale[i] = clampF(ny / yl, 0.2f, 4f); lutAdd[i] = 0f }
+                else { lutScale[i] = 1f; lutAdd[i] = ny - yl }
+            }
+        }
+        if (needVig) {
+            for (i in 0..VLUT) vigLut[i] = 1f - e.vignette * 0.6f * smooth01(0.35f, 1f, sqrt(i / VLUT.toFloat()))
+            for (x in 0 until w) { val dx = (x - w / 2f) / (w / 2f); dx2[x] = dx * dx }
+        }
+    }
+}
+
+/**
+ * Calcola le righe [cy0, cy1) dell'immagine.
+ * inBuf contiene i pixel a partire dalla riga inY0; luma ha lo stesso indice di inBuf (solo se serve il dettaglio);
+ * outBuf parte dalla riga outY0.
+ */
+private fun processRows(
+    p: TonalParams, w: Int, h: Int, cy0: Int, cy1: Int,
+    inBuf: IntArray, inY0: Int, luma: ByteArray?, outBuf: IntArray, outY0: Int, job: Job
+) {
+    val inv = 1f / 255f
+    val q = 0.25f * inv
+    for (y in cy0 until cy1) {
+        job.ensureActive()
+        val row = (y - inY0) * w
+        val orow = (y - outY0) * w
+        val u1 = (max(0, y - p.r1) - inY0) * w
+        val d1 = (min(h - 1, y + p.r1) - inY0) * w
+        val u2 = (max(0, y - p.r2) - inY0) * w
+        val d2 = (min(h - 1, y + p.r2) - inY0) * w
+        val dy = (y - h / 2f) / (h / 2f)
+        val dy2 = dy * dy
+
+        for (x in 0 until w) {
+            val px = inBuf[row + x]
+            var r = ((px shr 16) and 255) * inv
+            var g = ((px shr 8) and 255) * inv
+            var b = (px and 255) * inv
+
+            // 1) dettaglio: nitidezza / chiarezza / riduzione rumore (usa il piano di luminosita')
+            if (p.needDetail && luma != null) {
+                val lum = (luma[row + x].toInt() and 255) * inv
+                val nb = ((luma[row + max(0, x - p.r1)].toInt() and 255) + (luma[row + min(w - 1, x + p.r1)].toInt() and 255) +
+                    (luma[u1 + x].toInt() and 255) + (luma[d1 + x].toInt() and 255)) * q
+                val det = lum - nb
+                var dY = 0f
+                if (p.dn > 0f && abs(det) < 0.035f) dY -= det * p.dn * 0.9f
+                if (p.sharp > 0f) dY += clampF(det * p.sharp * 1.6f, -0.14f, 0.14f)
+                if (p.clar > 0f) {
+                    val nb2 = ((luma[row + max(0, x - p.r2)].toInt() and 255) + (luma[row + min(w - 1, x + p.r2)].toInt() and 255) +
+                        (luma[u2 + x].toInt() and 255) + (luma[d2 + x].toInt() and 255)) * q
+                    dY += clampF((lum - nb2) * p.clar * 0.9f * (4f * lum * (1f - lum)), -0.12f, 0.12f)
+                }
+                r += dY; g += dY; b += dY
+            }
+
+            // 2) esposizione + bilanciamento del bianco
+            if (p.needDetail || p.needGain) {
+                r = c01(r * p.rG); g = c01(g * p.gG); b = c01(b * p.bG)
+            }
+
+            // 3) ombre / luci / contrasto: una lettura di tabella
+            if (p.needTone) {
+                val yl = 0.299f * r + 0.587f * g + 0.114f * b
+                val i = (yl * TLUT + 0.5f).toInt()
+                val sc = p.lutScale[i]
+                val ad = p.lutAdd[i]
+                r = r * sc + ad; g = g * sc + ad; b = b * sc + ad
+                val mx0 = max(r, max(g, b))
+                if (mx0 > 1f) { val k = 1f / mx0; r *= k; g *= k; b *= k }
+            }
+
+            // 4) saturazione + vibranza (pelle protetta)
+            if (p.needSat) {
+                val gray = 0.299f * r + 0.587f * g + 0.114f * b
+                val mx = max(r, max(g, b))
+                val mn = min(r, min(g, b))
+                val sat = if (mx > 0f) (mx - mn) / mx else 0f
+                val skin = r > g && g > b && (r - b) > 0.06f && sat < 0.65f && r > 0.28f
+                val k = max(0f, 1f + p.sat + p.vib * (1f - sat) * (if (skin) 0.5f else 1f))
+                r = gray + (r - gray) * k
+                g = gray + (g - gray) * k
+                b = gray + (b - gray) * k
+            }
+
+            // 5) dissolvenza
+            if (p.needFade) { r = r * p.f1 + p.f2; g = g * p.f1 + p.f2; b = b * p.f1 + p.f2 }
+
+            // 6) vignettatura (tabella invece di sqrt per pixel)
+            if (p.needVig) {
+                var vi = ((p.dx2[x] + dy2) * 0.5f * VLUT).toInt()
+                if (vi > VLUT) vi = VLUT
+                val m = p.vigLut[vi]
+                r *= m; g *= m; b *= m
+            }
+
+            outBuf[orow + x] = (0xFF shl 24) or (to8(r) shl 16) or (to8(g) shl 8) or to8(b)
+        }
+    }
+}
+
+// =====================================================================================================
+//  Sessione di anteprima: cache + bitmap riusate. Usarne UNA per ogni dimensione (bozza / finale).
+// =====================================================================================================
+class EditSession(private val source: Bitmap) {
+    private data class GeoKey(val rot: Int, val flip: Boolean, val straighten: Float, val aspect: Int)
+
+    private val mutex = Mutex()
+    private var geoKey: GeoKey? = null
+    private var gw = 0
+    private var gh = 0
+    private var geoPix: IntArray? = null
+    private var geoLuma: ByteArray? = null
+    private var outPix: IntArray? = null
+    private val ring = arrayOfNulls<Bitmap>(3)   // 3 bitmap che ruotano: quella mostrata non viene mai riscritta
+    private var ri = 0
+
+    private fun nextBitmap(w: Int, h: Int): Bitmap {
+        ri = (ri + 1) % ring.size
+        var b = ring[ri]
+        if (b == null || b.isRecycled || b.width != w || b.height != h) {
+            b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            ring[ri] = b
+        }
+        return b!!
+    }
+
+    suspend fun render(st: EditState): Bitmap = mutex.withLock {
+        withContext(Dispatchers.Default) {
+            // geometria: ricalcolata solo se cambia rotazione / specchio / raddrizza / ritaglio
+            val key = GeoKey(st.rotation % 4, st.flipH, st.straighten, st.aspect)
+            if (key != geoKey) {
+                val g = PhotoEditEngine.geometry(source, st)
+                val n = g.width * g.height
+                var buf = geoPix
+                if (buf == null || buf.size != n) buf = IntArray(n)
+                g.getPixels(buf, 0, g.width, 0, 0, g.width, g.height)
+                geoPix = buf; gw = g.width; gh = g.height; geoLuma = null; geoKey = key
+                if (g !== source) g.recycle()
+            }
+            val w = gw
+            val h = gh
+            val pix = geoPix!!
+            val out = nextBitmap(w, h)
+            val e = st.effective()
+            if (PhotoEditEngine.noTonal(e)) {
+                out.setPixels(pix, 0, w, 0, 0, w, h)
+                return@withContext out
+            }
+
+            val p = TonalParams(e, w, h)
+            var luma: ByteArray? = null
+            if (p.needDetail) {
+                luma = geoLuma ?: ByteArray(pix.size).also { buildLuma(pix, it); geoLuma = it }
+            }
+            var dst = outPix
+            if (dst == null || dst.size != pix.size) { dst = IntArray(pix.size); outPix = dst }
+
+            val cores = Runtime.getRuntime().availableProcessors()
+            val chunk = (h / (cores * 2)).coerceIn(16, 96)
+            val lumaF = luma
+            val dstF = dst
+            coroutineScope {
+                var y0 = 0
+                while (y0 < h) {
+                    val a = y0
+                    launch { processRows(p, w, h, a, min(h, a + chunk), pix, 0, lumaF, dstF, 0, coroutineContext.job) }
+                    y0 += chunk
+                }
+            }
+            out.setPixels(dstF, 0, w, 0, 0, w, h)
+            out
+        }
     }
 }
