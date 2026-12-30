@@ -16,9 +16,10 @@ object CameraPreferences {
     private const val KEY_VISUAL_STYLE = "pref_visual_style"
     private const val KEY_WATERMARK = "pref_watermark"
     private const val KEY_STABILIZATION = "pref_stabilization"
+    private const val KEY_PHOTO_HORIZON_LEVEL = "pref_photo_horizon_level"
     private const val KEY_VOICE_SHUTTER = "pref_voice_shutter"
     private const val KEY_SEAMLESS_ZOOM = "pref_seamless_zoom_v2"
-    private const val KEY_GEMINI_RAW = "pref_gemini_raw"
+    private const val KEY_GEMINI_RAW = "pref_gemini_raw_v2"
     private const val KEY_MEGAPIXELS = "pref_megapixels"
     private const val KEY_RESOLUTION = "pref_resolution"
     private const val KEY_FPS = "pref_fps"
@@ -75,6 +76,15 @@ object CameraPreferences {
         prefs(context).edit().putBoolean(KEY_STABILIZATION, enabled).apply()
     }
 
+    // Disattivato di default: livellare l'orizzonte sulla foto richiede crop e seconda compressione JPEG
+    fun isPhotoHorizonLevelEnabled(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_PHOTO_HORIZON_LEVEL, false)
+    }
+
+    fun setPhotoHorizonLevelEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PHOTO_HORIZON_LEVEL, enabled).apply()
+    }
+
     fun isSeamlessZoomEnabled(context: Context): Boolean {
         return prefs(context).getBoolean(KEY_SEAMLESS_ZOOM, true)
     }
@@ -84,7 +94,7 @@ object CameraPreferences {
     }
 
     fun isGeminiRawPipelineEnabled(context: Context): Boolean {
-        return prefs(context).getBoolean(KEY_GEMINI_RAW, true)
+        return prefs(context).getBoolean(KEY_GEMINI_RAW, false)
     }
 
     fun setGeminiRawPipelineEnabled(context: Context, enabled: Boolean) {
@@ -183,6 +193,7 @@ object CameraPreferences {
     private const val KEY_CHRISTMAS_THEME = "pref_christmas_theme"
     private const val KEY_ENTERED_CODE = "pref_entered_code"
     private const val KEY_AUTO_UPDATE_CHECK = "pref_auto_update_check"
+    private const val KEY_APP_ICON = "pref_app_icon"
 
     fun getPhotoPostStrength(context: Context): Float {
         return prefs(context).getFloat(KEY_PHOTO_POST_STRENGTH, 0.9f)
@@ -276,6 +287,57 @@ object CameraPreferences {
 
     fun setAutoUpdateCheckEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTO_UPDATE_CHECK, enabled).apply()
+    }
+
+    fun getAppIcon(context: Context): String {
+        return prefs(context).getString(KEY_APP_ICON, "glossyXP") ?: "glossyXP"
+    }
+
+    fun setAppIcon(context: Context, iconId: String) {
+        prefs(context).edit().putString(KEY_APP_ICON, iconId).apply()
+    }
+
+    private const val KEY_TABLET_DECK_ON_LEFT = "pref_tablet_deck_on_left"
+
+    fun isTabletDeckOnLeft(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_TABLET_DECK_ON_LEFT, false)
+
+    fun setTabletDeckOnLeft(context: Context, onLeft: Boolean) {
+        prefs(context).edit().putBoolean(KEY_TABLET_DECK_ON_LEFT, onLeft).apply()
+    }
+
+    // ---- cornice Gatto Luna: sblocco con codice 683 ----
+    private const val KEY_MOON_CAT_UNLOCKED = "pref_moon_cat_frame_unlocked"
+    const val MOON_CAT_CODE = "683"
+
+    enum class FrameCodeRedeem { SUCCESS, ALREADY_REDEEMED, WRONG_CODE }
+
+    fun isMoonCatFrameUnlocked(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_MOON_CAT_UNLOCKED, false)
+
+    fun isFrameUnlocked(context: Context, frame: ProfileFrame): Boolean =
+        frame != ProfileFrame.MOON_CAT || isMoonCatFrameUnlocked(context)
+
+    fun redeemMoonCatFrameCode(context: Context, input: String): FrameCodeRedeem {
+        if (input.trim() != MOON_CAT_CODE) return FrameCodeRedeem.WRONG_CODE
+        if (isMoonCatFrameUnlocked(context)) return FrameCodeRedeem.ALREADY_REDEEMED
+        prefs(context).edit().putBoolean(KEY_MOON_CAT_UNLOCKED, true).apply()
+        return FrameCodeRedeem.SUCCESS
+    }
+
+    // ---- modalità "Animazioni fluide" (PerfTier.override): null = automatico ----
+    private const val KEY_SMOOTH_ANIMATIONS = "pref_smooth_animations"
+
+    fun getSmoothAnimationsOverride(context: Context): Boolean? {
+        val p = prefs(context)
+        return if (p.contains(KEY_SMOOTH_ANIMATIONS)) p.getBoolean(KEY_SMOOTH_ANIMATIONS, false) else null
+    }
+
+    fun setSmoothAnimationsOverride(context: Context, enabled: Boolean?) {
+        val editor = prefs(context).edit()
+        if (enabled == null) editor.remove(KEY_SMOOTH_ANIMATIONS)
+        else editor.putBoolean(KEY_SMOOTH_ANIMATIONS, enabled)
+        editor.apply()
     }
 }
 

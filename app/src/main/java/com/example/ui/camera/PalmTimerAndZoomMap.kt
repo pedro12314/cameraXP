@@ -131,6 +131,14 @@ fun ZoomMapInset(
                 .border(1.dp, Color.White.copy(alpha = 0.25f), outerShape)
                 .padding(3.dp)
 
+            "classic" -> Modifier
+                .width(92.dp)
+                .aspectRatio(frameAspect)
+                .clip(outerShape)
+                .background(Color(0xFF151518).copy(alpha = 0.85f), outerShape)
+                .border(1.5.dp, accentColor.copy(alpha = 0.9f), outerShape)
+                .padding(3.dp)
+
             else -> Modifier // "liquid_glass"
                 .width(92.dp)
                 .aspectRatio(frameAspect)

@@ -40,10 +40,19 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
 
-      - name: Crea .env (chiave Gemini per BuildConfig)
+      - name: Crea .env senza segreti (la chiave Gemini NON va nell'APK)
+        run: echo "GEMINI_API_KEY=MY_GEMINI_API_KEY" > .env
+
+      - name: Ricostruisci app/google-services.json da secret
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: echo "GEMINI_API_KEY=${GEMINI_API_KEY}" > .env
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "$GOOGLE_SERVICES_JSON" | tr -d '\n\r ' | base64 -d > app/google-services.json
+          else
+            echo "ERRORE: secret GOOGLE_SERVICES_JSON mancante"
+            exit 1
+          fi
 
       - name: Compila APK firmato
         env:

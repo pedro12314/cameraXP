@@ -6,11 +6,20 @@ package com.example.ui.camera
  * Salva SEMPRE una copia (EDIT_...) in Pictures/CAMERA_XP: l'originale non viene toccato.
  */
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.os.SystemClock
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -159,13 +168,6 @@ fun PhotoEditorScreen(
                     "No internet connection. Check your network and try again.",
                     "Connessione internet assente. Controlla la rete e riprova."
                 )
-            e.message?.contains("API key", ignoreCase = true) == true ||
-                e.message?.contains("HTTP 401") == true ||
-                e.message?.contains("HTTP 403") == true ->
-                trans.tr(
-                    "Gemini is not configured or unauthorized.",
-                    "Servizio Gemini non configurato o non autorizzato."
-                )
             e.message?.contains("HTTP 429") == true ->
                 trans.tr(
                     "Too many requests. Please wait a moment.",
@@ -175,6 +177,24 @@ fun PhotoEditorScreen(
                 (e.message?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
         }
         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+    }
+
+    suspend fun applyLocalAutoTone(base: Bitmap) {
+        val a = withContext(Dispatchers.Default) { PhotoEditEngine.autoAdjust(base) }
+        apply(
+            st.copy(
+                exposure = a.exposure,
+                contrast = a.contrast,
+                shadows = a.shadows,
+                highlights = a.highlights,
+                warmth = a.warmth,
+                tint = a.tint,
+                vibrance = a.vibrance,
+                saturation = a.saturation,
+                sharpness = a.sharpness,
+                clarity = a.clarity
+            )
+        )
     }
 
     val foldState = rememberFoldState()
@@ -295,17 +315,19 @@ fun PhotoEditorScreen(
                             scope.launch {
                                 busy = "tone"
                                 try {
-                                    val a = getGeminiSmartToneAdjustments(scaleLong(base, 768))
-                                    apply(st.copy(
-                                        exposure = (a.exposure * 0.15f).coerceIn(-0.6f, 0.6f),
-                                        contrast = ((a.contrast - 1f) * 2.5f).coerceIn(-1f, 1f),
-                                        warmth = ((a.gainR - a.gainB) * 3f).coerceIn(-1f, 1f),
-                                        tint = (((a.gainR + a.gainB) / 2f - a.gainG) * 4f).coerceIn(-1f, 1f)
-                                    ))
+                                    val launched = launchGeminiImageHandoff(
+                                        context = context,
+                                        bitmap = base,
+                                        prompt = GEMINI_SMART_TONES_PROMPT,
+                                        chooserTitle = trans.tr("Share with Gemini", "Condividi con Gemini")
+                                    )
+                                    if (!launched) {
+                                        applyLocalAutoTone(base)
+                                    }
                                 } catch (c: CancellationException) {
                                     throw c
-                                } catch (e: Throwable) {
-                                    toastErr(e)
+                                } catch (_: Throwable) {
+                                    applyLocalAutoTone(base)
                                 } finally {
                                     busy = null
                                 }
@@ -313,18 +335,22 @@ fun PhotoEditorScreen(
                         },
                         onGeminiRecreate = {
                             val base = previews[0] ?: return@AiPanel
-                            if (st.source == 2) { apply(st.copy(source = 0)); return@AiPanel }
                             scope.launch {
                                 busy = "gemini"
                                 try {
-                                    val g = recreateImageWithGemini(base)
-                                    geminiFull = g
-                                    previews[2] = scaleLong(g, perf.fineSide)
-                                    apply(st.copy(source = 2))
+                                    val launched = launchGeminiImageHandoff(
+                                        context = context,
+                                        bitmap = base,
+                                        prompt = GEMINI_RECREATE_PROMPT,
+                                        chooserTitle = trans.tr("Share with Gemini", "Condividi con Gemini")
+                                    )
+                                    if (!launched) {
+                                        applyLocalAutoTone(base)
+                                    }
                                 } catch (c: CancellationException) {
                                     throw c
-                                } catch (e: Throwable) {
-                                    toastErr(e)
+                                } catch (_: Throwable) {
+                                    applyLocalAutoTone(base)
                                 } finally {
                                     busy = null
                                 }
@@ -541,9 +567,126 @@ private fun AiPanel(
     card(Icons.Default.Hd, trans.tr("Detail & noise AI", "Dettagli e rumore AI"),
         trans.tr("Cleans noise and recovers detail on the device.", "Pulisce il rumore e recupera dettaglio sul telefono."), st.source == 1, onLocalAi)
     card(Icons.Default.Tune, trans.tr("Smart tones (Gemini)", "Toni intelligenti (Gemini)"),
-        trans.tr("Gemini suggests exposure, contrast and white balance.", "Gemini suggerisce esposizione, contrasto e bilanciamento."), false, onGeminiTone)
+        trans.tr("Copies a prompt and opens the photo in Gemini.", "Copia il prompt e apre la foto in Gemini."), false, onGeminiTone)
     card(Icons.Default.AutoAwesome, trans.tr("Recreate with Gemini", "Ricrea con Gemini"),
-        trans.tr("Rebuilds the image with generative AI (needs internet).", "Rigenera l'immagine con l'AI generativa (serve internet)."), st.source == 2, onGeminiRecreate)
+        trans.tr("Copies a prompt and shares the photo with Gemini.", "Copia il prompt e invia la foto a Gemini."), false, onGeminiRecreate)
+}
+
+private const val GEMINI_PACKAGE_NAME = "com.google.android.apps.bard"
+private const val GEMINI_HANDOFF_TOAST = "Prompt copiato: incollalo in Gemini"
+private const val GEMINI_HANDOFF_PREFIX = "gemini_handoff_"
+private const val GEMINI_HANDOFF_MAX_AGE_MS = 60L * 60L * 1000L // 1 ora
+
+private const val GEMINI_SMART_TONES_PROMPT =
+    "Analizza questa foto e dammi i valori numerici consigliati per sistemarla in modo naturale (esposizione, contrasto, alte luci, ombre, bilanciamento del bianco, saturazione e nitidezza). Spiega in 2 righe cosa correggere e perché, senza stravolgere la scena."
+
+private const val GEMINI_RECREATE_PROMPT =
+    "Ricrea questa foto mantenendo soggetto, composizione e prospettiva riconoscibili, ma migliora luce, pulizia e qualità generale. Specifica se preferisci uno stile realistico/editoriale o più cinematografico, evitando artefatti evidenti sul testo o sui bordi."
+
+private suspend fun launchGeminiImageHandoff(
+    context: Context,
+    bitmap: Bitmap,
+    prompt: String,
+    chooserTitle: String
+): Boolean {
+    val contentUri = withContext(Dispatchers.IO) {
+        runCatching {
+            val imagesDir = File(context.cacheDir, "images").apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - GEMINI_HANDOFF_MAX_AGE_MS
+            imagesDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith(GEMINI_HANDOFF_PREFIX) && f.lastModified() < cutoff) {
+                    runCatching { f.delete() }
+                }
+            }
+            val tempFile = File(imagesDir, "${GEMINI_HANDOFF_PREFIX}${System.currentTimeMillis()}.jpg")
+            FileOutputStream(tempFile).use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+                    return@runCatching null
+                }
+            }
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                tempFile
+            )
+        }.getOrNull()
+    } ?: return false
+
+    // Copia negli appunti il prompt esatto prima dell'handoff
+    runCatching {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Gemini Prompt", prompt))
+    }
+
+    val isGeminiInstalled = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                GEMINI_PACKAGE_NAME,
+                PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(GEMINI_PACKAGE_NAME, 0)
+        }
+        true
+    }.getOrDefault(false)
+
+    val baseIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "image/jpeg"
+        putExtra(Intent.EXTRA_STREAM, contentUri)
+        putExtra(Intent.EXTRA_TEXT, prompt)
+        clipData = ClipData(
+            "Photo and Prompt",
+            arrayOf("image/jpeg", "text/plain"),
+            ClipData.Item(prompt, null, contentUri)
+        )
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    val launchedDirect = if (isGeminiInstalled) {
+        val directIntent = Intent(baseIntent).apply {
+            setPackage(GEMINI_PACKAGE_NAME)
+        }
+        if (directIntent.resolveActivity(context.packageManager) != null) {
+            runCatching {
+                context.grantUriPermission(
+                    GEMINI_PACKAGE_NAME,
+                    contentUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            runCatching {
+                Toast.makeText(context, GEMINI_HANDOFF_TOAST, Toast.LENGTH_SHORT).show()
+                context.startActivity(directIntent)
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    if (launchedDirect) return true
+
+    val chooser = Intent.createChooser(baseIntent, chooserTitle).apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (context !is Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+    return runCatching {
+        if (baseIntent.resolveActivity(context.packageManager) != null) {
+            Toast.makeText(context, GEMINI_HANDOFF_TOAST, Toast.LENGTH_SHORT).show()
+            context.startActivity(chooser)
+            true
+        } else {
+            false
+        }
+    }.getOrDefault(false)
 }
 
 @Composable

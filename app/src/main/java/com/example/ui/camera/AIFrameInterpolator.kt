@@ -17,7 +17,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-class AIFrameInterpolator(private val apiKey: String = BuildConfig.GEMINI_API_KEY) {
+class AIFrameInterpolator(private val apiKey: String = com.example.ui.camera.GeminiKey.get()) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)

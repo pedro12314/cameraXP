@@ -1,5 +1,6 @@
 package com.example.ui.camera
 
+import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.ColorFilter as ComposeColorFilter
@@ -32,6 +33,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.SystemUpdate
 import com.example.R
@@ -145,6 +147,12 @@ import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.Exposure
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.BrandingWatermark
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Timer3
+import androidx.compose.material.icons.filled.Timer10
+import androidx.compose.material.icons.filled.TimerOff
 import androidx.compose.material.icons.filled.FilterCenterFocus
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Info
@@ -170,6 +178,9 @@ import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.CameraFront
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.AcUnit
+import com.example.ui.motion.PerfTier
+import com.example.ui.motion.perfShadow
+import com.example.ui.motion.rememberIsLifecycleStarted
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.TabletAndroid
 import androidx.compose.material.icons.filled.ChevronLeft
@@ -267,6 +278,7 @@ import java.io.FileOutputStream
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.awaitCancellation
@@ -446,10 +458,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     val zoomRatio = smoothZoom.ui
     val freezeFrame = remember { FreezeFrameState() }
     var previewViewInstance by remember { mutableStateOf<PreviewView?>(null) }
-    var focusPoint by remember { mutableStateOf<Offset?>(null) }
-    var isFocusSquareVisible by remember { mutableStateOf(false) }
-    val focusSquareScale = remember { Animatable(1.5f) }
-    val focusSquareAlpha = remember { Animatable(0f) }
+    var focusIndicator by remember { mutableStateOf<Offset?>(null) }
+    var tapFocusSuppressUntilMs by remember { mutableLongStateOf(0L) }
     var maxZoomRatio by remember { mutableFloatStateOf(100f) }
     var physicalMaxZoomRatio by remember { mutableFloatStateOf(10f) }
     val coroutineScope = rememberCoroutineScope()
@@ -467,7 +477,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             val minZ = if (isFrontCamera) 1f else (camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f)
             targetZoomRatio = z.coerceIn(minZ, if (isFrontCamera) 2f else maxZoomRatio.coerceAtMost(15f))
         },
-        apiKey = com.example.BuildConfig.GEMINI_API_KEY
+        apiKey = com.example.ui.camera.GeminiKey.get()
     )
     val isFramingBusy = sceneFraming.phase == FramingPhase.SCANNING || sceneFraming.phase == FramingPhase.GUIDING
     SideEffect { sceneFraming.notice = { msg -> toastState.show(msg) } }
@@ -508,7 +518,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     showAiPoseOverlay = true
                     coroutineScope.launch {
                         try {
-                            val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+                            val apiKey = com.example.ui.camera.GeminiKey.get()
                             val result = AiPoseAdvisorService.analyzeFrame(bmp, apiKey)
                             result.onSuccess { advice ->
                                 aiPoseAdvice = advice
@@ -551,7 +561,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     
     var isProMode by remember { mutableStateOf(false) }
     var isProEntering by remember { mutableStateOf(false) }
-    var proWaveTrigger by remember { mutableIntStateOf(0) }
     var proPanelTopPx by remember { mutableFloatStateOf(-1f) }
     var proCapsuleBoundsPx by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var proState by remember { mutableStateOf(ProModeState()) }
@@ -564,6 +573,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var isQrMode by remember { mutableStateOf(false) }
     var is360Mode by remember { mutableStateOf(false) }
     var showModeMenuPanel by remember { mutableStateOf(false) }
+    var modeTrayAnchorInRoot by remember { mutableStateOf<Offset?>(null) }
+    var filterTrayAnchorInRoot by remember { mutableStateOf<Offset?>(null) }
+    var lastTrayOpenedByFilter by remember { mutableStateOf(false) }
+    var trayDismissTrigger by remember { mutableIntStateOf(0) }
 
     // --- Document Scan Mode States ---
     var detectedDocQuad by remember { mutableStateOf<DocumentQuad?>(null) }
@@ -585,7 +598,16 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     // Angolo condiviso con il thread GL: è quello che ruota DAVVERO i fotogrammi
     // (preview + video registrato), non solo la UI Compose.
     val horizonAngleHolder = remember { HorizonAngleHolder() }
-    val horizonLockEffect = remember { HorizonLockCameraEffect(horizonAngleHolder) }
+    // L'effetto GL Horizon Lock resta SOLO su PREVIEW e VIDEO_CAPTURE (mai IMAGE_CAPTURE)
+    val horizonLockEffect = remember {
+        HorizonLockCameraEffect(
+            angleHolder = horizonAngleHolder,
+            targets = androidx.camera.core.CameraEffect.PREVIEW or androidx.camera.core.CameraEffect.VIDEO_CAPTURE
+        )
+    }
+    var isPhotoHorizonLevelEnabled by rememberSaveable {
+        mutableStateOf(CameraPreferences.isPhotoHorizonLevelEnabled(context))
+    }
 
     val horizonLock = remember(context) {
         AndroidHorizonLock(
@@ -599,8 +621,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         )
     }
 
-    DisposableEffect(isLockMode) {
-        if (isLockMode) {
+    DisposableEffect(isLockMode, isPhotoHorizonLevelEnabled) {
+        if (isLockMode || isPhotoHorizonLevelEnabled) {
             horizonLock.start()
         } else {
             horizonLock.stop()
@@ -681,44 +703,207 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 ?.let { Camera2CameraInfo.from(it).cameraId }
         }.getOrNull()
     }
-    val lenses = remember(cameraProvider, backCameras) {
-        if (cameraProvider == null) emptyList()
-        else LensDiscovery.discover(manager, backCameras, defaultBackId)
+    val lensList = remember(cameraProvider, backCameras) {
+        val list = mutableListOf<LensInfo>()
+        val manager = context.getSystemService(android.content.Context.CAMERA_SERVICE)
+            as android.hardware.camera2.CameraManager
+
+        // --- 1. Focale della main camera ---
+        var mainFocalLength = 4.3f
+        val mainCameraInfo = backCameras.firstOrNull { info ->
+            try {
+                androidx.camera.camera2.interop.Camera2CameraInfo.from(info).cameraId == "0"
+            } catch (e: Exception) { false }
+        } ?: backCameras.firstOrNull()
+
+        if (mainCameraInfo != null) {
+            try {
+                val c2 = androidx.camera.camera2.interop.Camera2CameraInfo.from(mainCameraInfo)
+                val focals = c2.getCameraCharacteristic(
+                    android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+                )
+                mainFocalLength = focals?.firstOrNull() ?: 4.3f
+            } catch (e: Exception) {
+                Log.w("LensDebug", "main focal fallback", e)
+            }
+        }
+        Log.d("LensDebug", "mainFocalLength=${mainFocalLength}mm backCameras=${backCameras.size}")
+
+        // --- 2. Classificazione lente ---
+        // ratio = focale / focale_main (NON invertito!)
+        //   <0.75 UW · 0.75..1.35 W · 1.35..4 T · >4 T+
+        // Macro: minFocus > 15 diottrie (~6.7 cm) E ratio vicino a 1
+        fun classify(chars: android.hardware.camera2.CameraCharacteristics,
+                     fallbackFocal: Float): Pair<Float, String> {
+            val focal = chars.get(
+                android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+            )?.firstOrNull() ?: fallbackFocal
+
+            val minFocus = chars.get(
+                android.hardware.camera2.CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            ) ?: 0f
+
+            val ratio = focal / mainFocalLength
+            val isMacro = minFocus > 15f && ratio in 0.6f..1.6f
+
+            val label = when {
+                isMacro       -> "M"
+                ratio < 0.75f -> "UW"
+                ratio < 1.35f -> "W"
+                ratio < 4.0f  -> "T"
+                else          -> "T+"
+            }
+            Log.d("LensDebug", "classify focal=$focal ratio=${"%.2f".format(ratio)} minFocus=$minFocus -> $label")
+            return focal to label
+        }
+
+        fun baseZoomFor(focal: Float, cameraId: String): Float {
+            if (cameraId == "0") return 1.0f
+            val ratio = focal / mainFocalLength
+            return when {
+                ratio < 0.6f  -> 0.5f
+                ratio < 0.85f -> 0.6f
+                ratio < 1.35f -> 1.0f
+                ratio < 2.5f  -> 2.0f
+                ratio < 4.0f  -> 3.0f
+                else          -> 5.0f
+            }
+        }
+
+        val added = mutableSetOf<String>()
+
+        // --- 3. Logical back cameras (solo se NON hanno sub-camere fisiche) ---
+        backCameras.forEach { info ->
+            val c2 = try {
+                androidx.camera.camera2.interop.Camera2CameraInfo.from(info)
+            } catch (e: Exception) { null } ?: return@forEach
+
+            val id = c2.cameraId
+            if (!added.add(id)) return@forEach
+
+            val physIds: Set<String> = try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P)
+                    manager.getCameraCharacteristics(id).physicalCameraIds
+                else emptySet()
+            } catch (e: Exception) { emptySet() }
+
+            // Se la logical ha più sub-camere, le rappresenteremo sotto come physical
+            if (physIds.size > 1) {
+                Log.d("LensDebug", "Skip logical camera $id with physIds=$physIds")
+                return@forEach
+            }
+
+            val chars = try { manager.getCameraCharacteristics(id) } catch (e: Exception) { null }
+                ?: return@forEach
+
+            val (focal, label) = classify(chars, mainFocalLength)
+            list.add(LensInfo(
+                id = "logical_$id",
+                label = label,
+                baseZoom = baseZoomFor(focal, id),
+                physicalId = null,
+                cameraInfo = info
+            ))
+        }
+
+        // --- 4. Physical sub-cameras della main logical ---
+        if (mainCameraInfo != null) {
+            val mainId = try {
+                androidx.camera.camera2.interop.Camera2CameraInfo.from(mainCameraInfo).cameraId
+            } catch (e: Exception) { "0" }
+
+            val physIds: Set<String> = try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P)
+                    manager.getCameraCharacteristics(mainId).physicalCameraIds
+                else emptySet()
+            } catch (e: Exception) { emptySet() }
+
+            physIds.forEach { physId ->
+                if (!added.add(physId)) return@forEach
+                try {
+                    val chars = manager.getCameraCharacteristics(physId)
+                    val caps = chars.get(
+                        android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+                    )
+                    val isRgb = caps?.contains(
+                        android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE
+                    ) == true
+                    if (!isRgb) return@forEach
+
+                    val (focal, label) = classify(chars, mainFocalLength)
+                    list.add(LensInfo(
+                        id = "physical_$physId",
+                        label = label,
+                        baseZoom = baseZoomFor(focal, physId),
+                        physicalId = physId,
+                        cameraInfo = mainCameraInfo
+                    ))
+                } catch (e: Exception) {
+                    Log.e("LensDebug", "Failed to read physical camera $physId", e)
+                }
+            }
+        }
+
+        // --- 5. Fallback ---
+        if (list.isEmpty()) {
+            list.add(LensInfo("logical_0", "W", 1.0f, null, mainCameraInfo))
+        }
+
+        // --- 6. Ordina per zoom e deduplica etichette ---
+        list.sortBy { it.baseZoom }
+        val uniqueLenses = mutableListOf<LensInfo>()
+        list.forEach { lens ->
+            var label = lens.label
+            var suffix = 1
+            while (uniqueLenses.any { it.label == label }) {
+                suffix++
+                label = "${lens.label}$suffix"
+            }
+            uniqueLenses.add(lens.copy(label = label))
+        }
+        Log.d("LensDebug", "Lenses: " + uniqueLenses.joinToString { "${it.label}@${it.baseZoom}x" })
+        uniqueLenses
     }
-    val useSeamlessZoom = isSeamlessZoomEnabled && lenses.size > 1
+
+    val useSeamlessZoom = isSeamlessZoomEnabled && lensList.size > 1
 
     // If seamless zoom is active and we have an active physical camera ID feedback from the sensor,
     // we map that physical ID to our discovered lens index so the UI highlights the correct lens!
-    LaunchedEffect(activePhysicalCameraId, lenses, useSeamlessZoom, isFrontCamera) {
-        if (!isFrontCamera && useSeamlessZoom && activePhysicalCameraId != null && lenses.isNotEmpty()) {
-            val matchedIndex = lenses.indexOfFirst { it.id == activePhysicalCameraId }
+    LaunchedEffect(activePhysicalCameraId, lensList, useSeamlessZoom, isFrontCamera) {
+        if (!isFrontCamera && useSeamlessZoom && activePhysicalCameraId != null && lensList.isNotEmpty()) {
+            val matchedIndex = lensList.indexOfFirst {
+                it.physicalId == activePhysicalCameraId ||
+                    it.id == "physical_$activePhysicalCameraId" ||
+                    it.id == "logical_$activePhysicalCameraId"
+            }
             if (matchedIndex >= 0 && selectedCameraIndex != matchedIndex) {
                 selectedCameraIndex = matchedIndex
             }
         }
     }
 
-    val lensList = remember(lenses) {
-        val list = lenses.map {
-            LensInfo(it.id, it.label, it.baseZoom, null, it.cameraInfo)
-        }
-        list
-    }
-
-    val cameraLabelsAndZooms = remember(lenses, lensList) {
-        if (lenses.isNotEmpty()) {
-            lenses.map { it.buttonText to it.baseZoom }
-        } else {
-            lensList.map { lens ->
-                val text = if (abs(lens.baseZoom - 1f) < 0.05f) lens.label
-                else "${lens.label} ${"%.1f".format(lens.baseZoom)}×"
-                text to lens.baseZoom
-            }
+    val cameraLabelsAndZooms = remember(lensList) {
+        lensList.map { lens ->
+            val text = if (abs(lens.baseZoom - 1f) < 0.05f) lens.label
+            else "${lens.label} ${"%.1f".format(lens.baseZoom)}×"
+            text to lens.baseZoom
         }
     }
 
     val selectedLens = remember(selectedCameraIndex, lensList) {
         lensList.getOrNull(selectedCameraIndex) ?: lensList.firstOrNull()
+    }
+
+    fun onLensSelected(lens: LensInfo) {
+        // CameraX commuta il sensore fisico internamente in base allo zoom
+        val cam = camera ?: return
+        val zs = cam.cameraInfo.zoomState.value
+        val target = lens.baseZoom.coerceIn(
+            zs?.minZoomRatio ?: 0.5f,
+            zs?.maxZoomRatio ?: lens.baseZoom.coerceAtLeast(1f)
+        )
+        Log.d("LensDebug", "onLensSelected: ${lens.label} (id=${lens.id}, phys=${lens.physicalId}) -> setZoomRatio($target)")
+        cam.cameraControl.setZoomRatio(target)
     }
 
     var isInitialLensSelected by remember { mutableStateOf(false) }
@@ -754,7 +939,14 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         (!stabCaps.hwVideoEis || !PREFER_HARDWARE_EIS) &&
         !isFrontCamera && !isLockMode && (isVideoMode || isTimelapseMode)
     val gyroHolder = remember { GyroStabilizerHolder() }
-    val gyroEffect = remember { GyroStabilizerCameraEffect(gyroHolder, context) }
+    // L'EIS software GL agisce SOLO su PREVIEW e VIDEO_CAPTURE (mai IMAGE_CAPTURE)
+    val gyroEffect = remember {
+        GyroStabilizerCameraEffect(
+            holder = gyroHolder,
+            context = context,
+            targets = androidx.camera.core.CameraEffect.PREVIEW or androidx.camera.core.CameraEffect.VIDEO_CAPTURE
+        )
+    }
     val steadyShutter = remember { SteadyShutter(context) }
     SideEffect {
         gyroHolder.enabled = useSoftwareEis
@@ -935,6 +1127,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     }
     
     var isSettingsMode by remember { mutableStateOf(false) }
+    var showProfileScreen by rememberSaveable { mutableStateOf(false) }
     var updateState by remember {
         mutableStateOf<UpdateUiState>(
             UpdateUiState.UpToDate(currentVersion = GitHubUpdateManager.CURRENT_VERSION)
@@ -1002,7 +1195,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         1f
     } else {
         camera?.cameraInfo?.zoomState?.value?.minZoomRatio
-            ?: lenses.minOfOrNull { it.baseZoom }
+            ?: lensList.minOfOrNull { it.baseZoom }
             ?: 1f
     }
     
@@ -1062,94 +1255,31 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         }
     }
     
-    val lightCapture = isDocumentMode || isQrMode
-    val imageCapture = remember(selectedMegapixels, actualCameraKey, lensKey, useSeamlessZoom, isOsOptimizationEnabled, selectedAspectRatio, isFrontCamera, lightCapture) {
-        // Documento / QR: niente buffer da 50-108 MP (causavano lag e crash), bastano 12 MP
-        val builder = ImageCapture.Builder()
-            .setCaptureMode(if (lightCapture) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setJpegQuality(100)
-            
-        try {
-            val activeCamId = if (isFrontCamera) {
-                frontCamIdStr
-            } else {
-                defaultBackId ?: manager.cameraIdList.firstOrNull { id ->
-                    try {
-                        val chars = manager.getCameraCharacteristics(id)
-                        chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
-                    } catch (e: Exception) { false }
-                }
-            }
-
-            val characteristics = activeCamId?.let { manager.getCameraCharacteristics(it) }
-            val map = characteristics?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val baseSizes = map?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
-            val maxResSizes = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                characteristics?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
-                    ?.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
-            } else {
-                emptyList()
-            }
-            val sizes = (baseSizes + maxResSizes).takeIf { it.isNotEmpty() }
-            
-            val targetMp = (parseMegapixels(selectedMegapixels) ?: 12f)
-                .let { if (lightCapture) minOf(it, 12f) else it }
-            
-            val closestSize = sizes?.minByOrNull { size ->
-                val sizeMp = (size.width.toLong() * size.height.toLong() / 1_000_000f)
-                Math.abs(sizeMp - targetMp)
-            } ?: run {
-                val width = if (targetMp >= 108f) 12000 else if (targetMp >= 48f) 8000 else if (targetMp >= 24f) 5657 else 4000
-                val height = if (targetMp >= 108f) 9000 else if (targetMp >= 48f) 6000 else if (targetMp >= 24f) 4242 else 3000
-                android.util.Size(width, height)
-            }
-            
-            val targetRatio = if (selectedAspectRatio == "9:16" || selectedAspectRatio == "Full") {
-                androidx.camera.core.AspectRatio.RATIO_16_9
-            } else {
-                androidx.camera.core.AspectRatio.RATIO_4_3
-            }
-
-            try {
-                val aspectStrategy = androidx.camera.core.resolutionselector.AspectRatioStrategy(
-                    targetRatio,
-                    androidx.camera.core.resolutionselector.AspectRatioStrategy.FALLBACK_RULE_AUTO
-                )
-                val resSelector = androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(aspectStrategy)
-                    .setResolutionStrategy(
-                        androidx.camera.core.resolutionselector.ResolutionStrategy(
-                            closestSize,
-                            androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
-                    )
-                    .build()
-                builder.setResolutionSelector(resSelector)
-                Log.d("CameraScreen", "Successfully set ResolutionSelector target size: $closestSize for megapixel: $selectedMegapixels, ratio: $targetRatio")
-            } catch (e: Exception) {
-                @Suppress("DEPRECATION")
-                builder.setTargetResolution(closestSize)
-            }
-        } catch (e: Exception) {
-            Log.e("CameraScreen", "Failed to adapt camera to selected megapixel", e)
-        }
-
-        if (isOsOptimizationEnabled) {
-            try {
-                val extender = androidx.camera.camera2.interop.Camera2Interop.Extender(builder)
-                extender.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.EDGE_MODE, android.hardware.camera2.CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                extender.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE, android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                extender.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.HOT_PIXEL_MODE, android.hardware.camera2.CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    extender.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.SHADING_MODE, android.hardware.camera2.CaptureRequest.SHADING_MODE_HIGH_QUALITY)
-                    extender.setCaptureRequestOption(android.hardware.camera2.CaptureRequest.DISTORTION_CORRECTION_MODE, android.hardware.camera2.CaptureRequest.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
-                }
-            } catch (e: Exception) {
-                Log.e("CameraScreen", "Failed to set OS optimization options on imageCapture", e)
+    val currentCameraId = remember(isFrontCamera, frontCamIdStr, defaultBackId) {
+        if (isFrontCamera) {
+            frontCamIdStr
+        } else {
+            defaultBackId ?: manager.cameraIdList.firstOrNull { id ->
+                runCatching {
+                    manager.getCameraCharacteristics(id)
+                        .get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+                }.getOrDefault(false)
             }
         }
-        
-        builder.build()
+    }
+    var useImageCaptureFallback by remember(currentCameraId) { mutableStateOf(false) }
+    val displayRotation = remember(context) {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? android.hardware.display.DisplayManager
+        dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation ?: android.view.Surface.ROTATION_0
+    }
+    val imageCapture = remember(currentCameraId, actualCameraKey, lensKey, displayRotation, useImageCaptureFallback) {
+        PhotoQuality.build(
+            context = context,
+            cameraId = currentCameraId,
+            rotation = displayRotation,
+            useFallbackResolution = useImageCaptureFallback
+        )
     }
 
     CameraDisplayRotationEffect(
@@ -1163,6 +1293,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var manualFocusDistance by remember { mutableFloatStateOf(0.40f) } // 0.0f = Macro detail close-up, 1.0f = landscape infinity
     var focusPeakingColor by remember { mutableStateOf(Color(0xFF00FF66)) } // Bright Neon Green, can toggle to Red, Blue, Yellow
     var showManualFocusSlider by remember { mutableStateOf(false) }
+    var tapFocusResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    DisposableEffect(camera) {
+        onDispose { tapFocusResetJob?.cancel() }
+    }
     
     var isExposingNight by remember { mutableStateOf(false) }
     var nightExposureProgress by remember { mutableFloatStateOf(0f) }
@@ -1171,6 +1305,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var gridStyle by remember { mutableStateOf(GridPrefs.getStyle(context)) }
     var gridVariant by remember { mutableIntStateOf(GridPrefs.getVariant(context)) }
     var showGridPicker by remember { mutableStateOf(false) }
+    var showQuickPanel by remember { mutableStateOf(false) }
     val showGrid = gridStyle != GridStyle.OFF
     var flashMode by remember { mutableIntStateOf(CameraPreferences.getFlashMode(context)) } // OFF, ON, AUTO
     var isTorchOn by remember { mutableStateOf(false) }
@@ -1233,9 +1368,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var accentColorVal by rememberSaveable { mutableStateOf(CameraPreferences.getAccentColor(context)) }
     val accentColor = if (isChristmasTheme) ChristmasGold else Color(accentColorVal)
     var selectedLanguage by rememberSaveable { mutableStateOf(CameraPreferences.getLanguage(context)) }
-    var visualStyleEffect by rememberSaveable { mutableStateOf(CameraPreferences.getVisualStyle(context)) } // "liquid_glass", "opaque", "disabled"
+    var visualStyleEffect by rememberSaveable { mutableStateOf(CameraPreferences.getVisualStyle(context)) } // "liquid_glass", "opaque", "classic", "disabled"
     // Tema natalizio è opaco: sovrascrive completamente glass/opaque/disabled
     val effectiveVisualStyle = if (isChristmasTheme) "disabled" else visualStyleEffect
+    val isV35Classic = effectiveVisualStyle == "classic" && !isProMode && !isChristmasTheme
     
     fun trans(en: String, it: String, fr: String = en, de: String = en, es: String = en, ru: String = en): String {
         return when (selectedLanguage) {
@@ -1387,6 +1523,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     var uiFreeBottomPx by remember { mutableStateOf(-1f) }
     var viewfinderFrameBoundsInRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var snowOverlayOriginInRoot by remember { mutableStateOf(Offset.Zero) }
+    var tabletDeckOnLeft by remember { mutableStateOf(CameraPreferences.isTabletDeckOnLeft(context)) }
     val foldState = rememberFoldState()
     val exitProMode: () -> Unit = {
         isProMode = false
@@ -1438,16 +1575,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
         label = "photo_shutter_bg"
     )
-    val recordingPulseTransition = rememberInfiniteTransition(label = "rec_pulse")
-    val recordingPulseAlpha by recordingPulseTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "rec_alpha"
-    )
     
     // Low frequency organic hand-held motion loop simulating gyro camera jitter - Zeroed out to keep the image perfectly still
     LaunchedEffect(isRecording, isStabilizationEnabled) {
@@ -1470,9 +1597,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         val cameraProvider = cameraProvider ?: return@LaunchedEffect
 
         // If concurrently bound to the current camera key, avoid re-binding on mode switch to prevent flicker
-        val softEisEffect = if (useSoftwareEis) gyroEffect else null
+        val isVideoLikeMode = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode
+        val softEisEffect = if (useSoftwareEis && isVideoLikeMode) gyroEffect else null
         val extensionsManager = if (photoExtensionMode != EXT_NONE) awaitExtensionsManager(context, cameraProvider) else null
-        val targetCameraKey = "${actualCameraKey}_${lensKey}_concurrent_${isConcurrentSupported}_lock_${isLockMode}_eis_${useSoftwareEis}"
+        val targetCameraKey = "${actualCameraKey}_${lensKey}_concurrent_${isConcurrentSupported}_lock_${isLockMode}_eis_${softEisEffect != null}_fb_${useImageCaptureFallback}"
         if (isConcurrentSupported && currentBoundCameraKey == targetCameraKey && cameraProvider.isBound(preview)) {
             Log.d("CameraScreen", "Skipping rebind: camera already concurrently bound")
             return@LaunchedEffect
@@ -1512,19 +1640,19 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 if (isConcurrentSupported) {
                     try {
                         val bound = if (isLockMode) {
-                            // Anche nel ramo "concorrente" serve passare dallo
-                            // stesso UseCaseGroup con l'effetto, altrimenti su
-                            // questo device (che supporta camere concorrenti)
-                            // Horizon Lock non viene mai applicato ai frame reali.
+                            // Horizon Lock solo su preview e video: MAI aggiungere imageCapture
+                            // al UseCaseGroup con CameraEffect per evitare ricampionamento GL.
                             val group = UseCaseGroup.Builder()
                                 .addUseCase(preview)
-                                .addUseCase(imageCapture)
                                 .addUseCase(videoCapture)
                                 .addEffect(horizonLockEffect)
                                 .build()
                             cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, group)
+                        } else if (softEisEffect != null) {
+                            // Con EIS software attivo (solo video/timelapse) escludiamo imageCapture dal gruppo GL
+                            bindUseCases(cameraProvider, lifecycleOwner, cameraSelector, softEisEffect, preview, videoCapture)
                         } else {
-                            bindUseCases(cameraProvider, lifecycleOwner, cameraSelector, softEisEffect, preview, imageCapture, videoCapture)
+                            cameraProvider.bindToLifecycle(lifecycleOwner, cameraSelector, preview, imageCapture, videoCapture)
                         }
                         currentBoundCameraKey = targetCameraKey
                         bound
@@ -1562,6 +1690,11 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     }
                 }
             } catch (e: Exception) {
+                if (!useImageCaptureFallback && !isLockMode && !isVideoMode && !isTimelapseMode && !isSlowMoMode) {
+                    Log.w("PhotoQuality", "Bind ImageCapture fallito con HIGHEST_AVAILABLE_STRATEGY, riprovo con Size(1920,1080) CLOSEST_HIGHER_THEN_LOWER", e)
+                    useImageCaptureFallback = true
+                    return@LaunchedEffect
+                }
                 Log.w("CameraScreen", "Failed binding with cameraSelector, attempting default fallback", e)
                 val fallbackSelector = if (isFrontCamera && cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
@@ -1592,6 +1725,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             
             if (bindCamera != null) {
                 camera = bindCamera
+                Log.d("PhotoQuality", "NEGOTIATED ${imageCapture.resolutionInfo?.resolution}")
                 physicalMaxZoomRatio = bindCamera.cameraInfo.zoomState.value?.maxZoomRatio ?: 10f
                 if (physicalMaxZoomRatio < 1f) physicalMaxZoomRatio = 10f
                 maxZoomRatio = when {
@@ -1722,7 +1856,9 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 if (isCapturing) isCapturing = false
             }
             val snapshotQuad = detectedDocQuad   // solo diagnostica
+            resetAeAwbBeforeCapture(camera)
             imageCapture.flashMode = flashMode
+            Log.d("LensDebug", "takePicture(doc) res=${imageCapture.resolutionInfo?.resolution}")
             takePhoto(
                 imageCapture = imageCapture,
                 executor = ContextCompat.getMainExecutor(context),
@@ -1766,7 +1902,9 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 if (isNightMode) {
                     isExposingNight = true
                     nightExposureProgress = 0f
+                    resetAeAwbBeforeCapture(camera)
                     imageCapture.flashMode = flashMode
+                    Log.d("LensDebug", "takePicture(night) res=${imageCapture.resolutionInfo?.resolution}")
                     takePhoto(
                         imageCapture = imageCapture,
                         executor = ContextCompat.getMainExecutor(context),
@@ -1857,7 +1995,15 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 }
 
                                 // Resize the final enhanced photo to the selected megapixels count
-                                val finalEnhanced = resizeBitmapToMegapixels(watermarked, selectedMegapixels)
+                                val resized = resizeBitmapToMegapixels(watermarked, selectedMegapixels)
+                                val finalEnhanced = if (isPhotoHorizonLevelEnabled) {
+                                    // ATTENZIONE: livellare l'orizzonte sulla foto comporta una SECONDA
+                                    // compressione JPEG e un crop dei bordi, quindi costa qualità: off di default.
+                                    PhotoQuality.levelHorizon(resized, horizonAngleHolder.angleDegrees)
+                                } else {
+                                    resized
+                                }
+                                Log.d("PhotoQuality", "NEGOTIATED ${imageCapture.resolutionInfo?.resolution}")
                                 lastCapturedPhoto = finalEnhanced
                                 lastCapturedVideoUri = null // Reset last video uri since this is a photo
                                 isExposingNight = false
@@ -1877,8 +2023,75 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             isCapturing = false
                         }
                     )
-                } else {
+                } else if (!isGeminiRawPipelineEnabled && !isWatermarkEnabled && currentFilter.equals("Normale", ignoreCase = true) && digitalZoom <= 1.001f) {
+                    // Percorso JPEG hardware diretto a piena risoluzione (nessun ricampionamento GL né ricodifica)
+                    resetAeAwbBeforeCapture(camera)
                     imageCapture.flashMode = flashMode
+                    Log.d("LensDebug", "takePicture(directJpeg) res=${imageCapture.resolutionInfo?.resolution}")
+                    val tempFile = java.io.File(context.cacheDir, "CAMERA_XP_${System.currentTimeMillis()}.jpg")
+                    val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+                    val horizonDegSnapshot = horizonAngleHolder.angleDegrees
+                    val shouldLevelHorizon = isPhotoHorizonLevelEnabled
+                    imageCapture.takePicture(
+                        outputOptions,
+                        Dispatchers.IO.asExecutor(),
+                        object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                val savedFile = outputFileResults.savedUri?.path?.let { java.io.File(it) } ?: tempFile
+                                Log.d("PhotoQuality", "NEGOTIATED ${imageCapture.resolutionInfo?.resolution}")
+                                if (shouldLevelHorizon) {
+                                    runCatching {
+                                        val bmp = BitmapFactory.decodeFile(savedFile.absolutePath)
+                                        if (bmp != null) {
+                                            val leveled = PhotoQuality.levelHorizon(bmp, horizonDegSnapshot)
+                                            PhotoQuality.saveJpeg(leveled, savedFile, 100)
+                                            if (leveled !== bmp) leveled.recycle()
+                                            bmp.recycle()
+                                        }
+                                    }.onFailure { err ->
+                                        Log.e("PhotoQuality", "Failed to level horizon", err)
+                                    }
+                                }
+                                PhotoQuality.logPhoto(savedFile)
+                                val previewThumb = decodeOrientedThumbnail(savedFile, 1600)
+                                coroutineScope.launch {
+                                    saveJpegFileToGallery(context, savedFile)
+                                    withContext(Dispatchers.IO) {
+                                        if (tempFile.exists()) tempFile.delete()
+                                    }
+                                    unlockExposureAfterCapture(camera)
+                                    isCapturing = false
+                                    if (previewThumb != null) {
+                                        animSnapPhoto = previewThumb
+                                        lastCapturedPhoto = previewThumb
+                                        lastCapturedVideoUri = null
+                                        islandSavedThumbnail = previewThumb
+                                        islandSavedIsVideo = false
+                                        isIslandSavedVisible = true
+                                        snapAnimProgress.snapTo(0f)
+                                        snapAnimProgress.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = tween(650, easing = FastOutSlowInEasing)
+                                        )
+                                        animSnapPhoto = null
+                                    }
+                                }
+                            }
+
+                            override fun onError(exception: ImageCaptureException) {
+                                if (tempFile.exists()) tempFile.delete()
+                                coroutineScope.launch {
+                                    unlockExposureAfterCapture(camera)
+                                    Log.e("CameraScreen", "Error taking direct JPEG photo", exception)
+                                    isCapturing = false
+                                }
+                            }
+                        }
+                    )
+                } else {
+                    resetAeAwbBeforeCapture(camera)
+                    imageCapture.flashMode = flashMode
+                    Log.d("LensDebug", "takePicture(merged) res=${imageCapture.resolutionInfo?.resolution} digitalZoom=$digitalZoom")
                     takePhotoMerged(
                         imageCapture = imageCapture,
                         executor = ContextCompat.getMainExecutor(context),
@@ -1962,7 +2175,15 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 }
 
                                 // Resize the final enhanced photo to the selected megapixels count
-                                val finalEnhanced = resizeBitmapToMegapixels(watermarked, selectedMegapixels)
+                                val resized = resizeBitmapToMegapixels(watermarked, selectedMegapixels)
+                                val finalEnhanced = if (isPhotoHorizonLevelEnabled) {
+                                    // ATTENZIONE: livellare l'orizzonte sulla foto comporta una SECONDA
+                                    // compressione JPEG e un crop dei bordi, quindi costa qualità: off di default.
+                                    PhotoQuality.levelHorizon(resized, horizonAngleHolder.angleDegrees)
+                                } else {
+                                    resized
+                                }
+                                Log.d("PhotoQuality", "NEGOTIATED ${imageCapture.resolutionInfo?.resolution}")
                                 lastCapturedPhoto = finalEnhanced
                                 lastCapturedVideoUri = null // Reset last video uri since this is a photo
                                 isCapturing = false
@@ -2048,6 +2269,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 val builder = CaptureRequestOptions.Builder()
 
                 val isManualFocusActive = showManualFocusSlider || (isProMode && proState.isManualFocus)
+                if (!isManualFocusActive && System.currentTimeMillis() < tapFocusSuppressUntilMs) {
+                    Log.d("Focus", "skip Camera2 options overwrite during active tap-to-focus")
+                    return@LaunchedEffect
+                }
                 if (!isManualFocusActive) {
                     val afMode = when {
                         isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -2093,6 +2318,12 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         builder.setCaptureRequestOption(
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        )
+                    } else if (supportsEis) {
+                        // Forza EIS OFF in modalità foto per evitare crop del sensore quando si rientra dal video
+                        builder.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                         )
                     }
                 } else {
@@ -2187,6 +2418,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             foldState = foldState
         )
         val viewfinderPaneWidthDp = when {
+            adaptiveSpec.useTabletFloatingPod -> adaptiveSpec.maxWidth
             adaptiveSpec.useSideCameraSplit &&
                 adaptiveSpec.foldState.posture == FoldPosture.BOOK &&
                 adaptiveSpec.hingeLeftDp > 220.dp -> adaptiveSpec.hingeLeftDp
@@ -2286,6 +2518,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             .fillMaxWidth()
                             .height(adaptiveSpec.hingeTopDp)
                             .align(Alignment.TopStart)
+                        adaptiveSpec.useTabletFloatingPod -> Modifier.fillMaxSize()
                         adaptiveSpec.useSideCameraSplit -> Modifier
                             .width(viewfinderPaneWidthDp)
                             .fillMaxHeight()
@@ -2296,8 +2529,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             modifier = viewfinderPaneModifier
                                 .layerBackdrop(cameraBackdrop)
                                 .hazeSource(state = hazeState)
-                                .background(if (isChristmasTheme) XmasBg else if (isProMode) ProDeckColor else Color.Black)
-                                .then(if (isProMode) Modifier.cameraLeatherSurface(showTopBezel = false, showStitching = false) else Modifier)
+                                .background(if (isChristmasTheme) XmasBg else Color.Black)
                                 .clipToBounds()
                         .onGloballyPositioned { coordinates ->
                             val positionInRoot = coordinates.positionInRoot()
@@ -2314,52 +2546,6 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 }
                             }
                         }
-                        .pointerInput(maxZoomRatio, camera) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    val previewView = previewViewInstance
-                                    val cameraControl = camera?.cameraControl
-                                    showManualFocusSlider = false // Turn off manual focus to let autofocus work perfectly!
-                                    if (isProMode && proState.isManualFocus) {
-                                        proState = proState.copy(isManualFocus = false)
-                                    }
-                                    if (previewView != null && cameraControl != null) {
-                                        try {
-                                            val factory = previewView.meteringPointFactory
-                                            val point = factory.createPoint(offset.x, offset.y)
-                                            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB)
-                                                .setAutoCancelDuration(4, TimeUnit.SECONDS)
-                                                .build()
-                                            cameraControl.startFocusAndMetering(action)
-                                        } catch (e: Exception) {
-                                            Log.e("CameraScreen", "Autofocus failed", e)
-                                        }
-                                    }
-                                    
-                                    focusPoint = offset
-                                    isFocusSquareVisible = true
-                                    coroutineScope.launch {
-                                        focusSquareScale.snapTo(1.5f)
-                                        focusSquareAlpha.snapTo(1f)
-                                        
-                                        focusSquareScale.animateTo(
-                                            targetValue = 1.0f,
-                                            animationSpec = spring(
-                                                dampingRatio = Spring.DampingRatioMediumBouncy,
-                                                stiffness = Spring.StiffnessMedium
-                                            )
-                                        )
-                                        
-                                        kotlinx.coroutines.delay(1500)
-                                        focusSquareAlpha.animateTo(
-                                            targetValue = 0f,
-                                            animationSpec = tween(500)
-                                        )
-                                        isFocusSquareVisible = false
-                                    }
-                                }
-                            )
-                        }
                 ) {
                     val parentWidth = maxWidth
                     val parentHeight = maxHeight
@@ -2371,23 +2557,23 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         else -> null
                     }
                     val density = LocalDensity.current
-                    val isSplitMode = adaptiveSpec.useSideCameraSplit || adaptiveSpec.useTabletopCameraSplit
+                    val isSplitMode = !adaptiveSpec.useTabletFloatingPod &&
+                        (adaptiveSpec.useSideCameraSplit || adaptiveSpec.useTabletopCameraSplit)
+                    val vfTopPx = if (viewfinderCenterOffset != Offset.Zero) {
+                        viewfinderCenterOffset.y - with(density) { parentHeight.toPx() } / 2f
+                    } else 0f
+                    val freeTop = with(density) { (uiFreeTopPx - vfTopPx).toDp() }
+                    val freeBottom = with(density) { (uiFreeBottomPx - vfTopPx).toDp() }
+                    val availH = freeBottom - freeTop
+                    val measured = !isSplitMode && uiFreeTopPx >= 0f && uiFreeBottomPx > uiFreeTopPx && availH > 160.dp
                     val frameModifier = if (targetRatio != null) {
                         val parentRatio = parentWidth / parentHeight
                         val frameW = if (parentRatio > targetRatio) parentHeight * targetRatio else parentWidth
                         val frameH = if (parentRatio > targetRatio) parentHeight else parentWidth / targetRatio
-                        // Spazio libero tra barra in alto e controlli in basso (relativo a questo contenitore)
-                        val vfTopPx = if (viewfinderCenterOffset != Offset.Zero) {
-                            viewfinderCenterOffset.y - with(density) { parentHeight.toPx() } / 2f
-                        } else 0f
-                        val freeTop = with(density) { (uiFreeTopPx - vfTopPx).toDp() }
-                        val freeBottom = with(density) { (uiFreeBottomPx - vfTopPx).toDp() }
-                        val availH = freeBottom - freeTop
-                        val measured = !isSplitMode && uiFreeTopPx >= 0f && uiFreeBottomPx > uiFreeTopPx && availH > 160.dp
-                        if (measured && isProMode) {
-                            // PRO: il mirino sta tutto sopra la plancia, centrato nello spazio libero
+                        if (measured && (isProMode || isV35Classic)) {
+                            // PRO e Nostalgia v3.5: il mirino sta tutto tra barra superiore e deck inferiore neri
                             val fh = minOf(frameH, availH)
-                            val fw = fh * targetRatio
+                            val fw = minOf(fh * targetRatio, parentWidth)
                             val desiredTop = freeTop + (availH - fh) / 2f
                             val centeredTop = (parentHeight - fh) / 2f
                             Modifier
@@ -2411,6 +2597,13 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 .fillMaxWidth()
                                 .height(parentWidth / targetRatio)
                         }
+                    } else if (isV35Classic && measured) {
+                        val desiredTop = freeTop
+                        val centeredTop = (parentHeight - availH) / 2f
+                        Modifier
+                            .fillMaxWidth()
+                            .height(availH)
+                            .offset(y = desiredTop - centeredTop)
                     } else {
                         Modifier.fillMaxSize()
                     }
@@ -2442,9 +2635,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 viewfinderFrameBoundsInRoot = coords.boundsInRoot()
                             }
                     ) {
-                        AndroidView(
-                        factory = { ctx ->
-                            PreviewView(ctx).apply {
+                        val previewView = remember {
+                            PreviewView(context).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -2453,72 +2645,101 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 // Force COMPATIBLE (TextureView) mode to enable frame-buffering,
                                 // eliminate flickering, and perfectly support Compose scaling/offset transformations.
                                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                previewViewInstance = this
+                            }
+                        }
+                        val currentCamera by rememberUpdatedState(camera)
+                        val currentIsProMode by rememberUpdatedState(isProMode)
+                        val currentProState by rememberUpdatedState(proState)
+                        val currentIsVideoLike by rememberUpdatedState(isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode)
+                        val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
-                                // Set up responsive touch-to-focus event listener
-                                val gestureDetector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
-                                    override fun onSingleTapUp(e: MotionEvent): Boolean {
-                                        val x = e.x
-                                        val y = e.y
-                                        
-                                        // Map the tapped coordinates to a camera focus/metering point
-                                        val cameraControl = camera?.cameraControl
-                                        showManualFocusSlider = false // Turn off manual focus to let autofocus work perfectly!
-                                        if (isProMode && proState.isManualFocus) {
-                                            proState = proState.copy(isManualFocus = false)
-                                        }
-                                        if (cameraControl != null) {
-                                            try {
-                                                val factory = meteringPointFactory
-                                                val point = factory.createPoint(x, y)
-                                                val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE or FocusMeteringAction.FLAG_AWB)
-                                                    .setAutoCancelDuration(4, TimeUnit.SECONDS)
-                                                    .build()
-                                                cameraControl.startFocusAndMetering(action)
-                                            } catch (ex: Exception) {
-                                                Log.e("CameraScreen", "Autofocus via PreviewView tap failed", ex)
-                                            }
-                                        }
-                                        
-                                        // Track coordinates to show the premium visual focus square
-                                        focusPoint = Offset(x, y)
-                                        isFocusSquareVisible = true
-                                        coroutineScope.launch {
-                                            focusSquareScale.snapTo(1.5f)
-                                            focusSquareAlpha.snapTo(1f)
-                                            
-                                            focusSquareScale.animateTo(
-                                                targetValue = 1.0f,
-                                                animationSpec = spring(
-                                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                                    stiffness = Spring.StiffnessMedium
-                                                )
-                                            )
-                                            
-                                            kotlinx.coroutines.delay(1500)
-                                            focusSquareAlpha.animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = tween(500)
-                                            )
-                                            isFocusSquareVisible = false
-                                        }
-                                        return true
+                        LaunchedEffect(previewView) {
+                            previewViewInstance = previewView
+                        }
+
+                        val isEmulatorPreview = remember { UserProfiles.isRunningInEmulator() }
+
+                        val previewFilterPaint = remember(currentFilter) {
+                            ColorFilterEngine.getComposeColorMatrix(currentFilter)?.let { cm ->
+                                androidx.compose.ui.graphics.Paint().apply {
+                                    colorFilter = ComposeColorFilter.colorMatrix(cm)
+                                }
+                            }
+                        }
+
+                        AndroidView(
+                        factory = { previewView },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .touchProbe("CameraPreview", Color.Green)
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    val cam = currentCamera
+                                    if (cam == null) {
+                                        Log.d("Focus", "tap ignored: camera == null at $offset")
+                                        return@detectTapGestures
                                     }
-                                })
 
-                                setOnTouchListener { _, event ->
-                                    val handled = gestureDetector.onTouchEvent(event)
-                                    // Let parent gestures like pinch-to-zoom handle multi-touch events
-                                    if (event.pointerCount > 1) {
-                                        false
-                                    } else {
-                                        handled
+                                    // 1) Riallinea AF/AE se la PRO mode manuale o lo slider manuale li avevano spenti
+                                    tapFocusSuppressUntilMs = System.currentTimeMillis() + 3100L
+                                    showManualFocusSlider = false
+                                    if (currentIsProMode && currentProState.isManualFocus) {
+                                        proState = currentProState.copy(isManualFocus = false)
+                                    }
+                                    runCatching {
+                                        val c2 = Camera2CameraControl.from(cam.cameraControl)
+                                        c2.clearCaptureRequestOptions() // rimuove CONTROL_AF_MODE=OFF e LENS_FOCUS_DISTANCE
+                                        c2.addCaptureRequestOptions(
+                                            CaptureRequestOptions.Builder()
+                                                .setCaptureRequestOption(
+                                                    CaptureRequest.CONTROL_AF_MODE,
+                                                    if (currentIsVideoLike) {
+                                                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                                    } else {
+                                                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                                    }
+                                                )
+                                                .setCaptureRequestOption(
+                                                    CaptureRequest.CONTROL_AE_MODE,
+                                                    CaptureRequest.CONTROL_AE_MODE_ON
+                                                )
+                                                .build()
+                                        )
+                                    }.onFailure {
+                                        Log.w("Focus", "AF/AE reset failed", it)
+                                    }
+
+                                    // 2) Crea il metering point nelle coordinate del PreviewView
+                                    val factory = previewView.meteringPointFactory
+                                    val point = factory.createPoint(offset.x, offset.y)
+                                    val action = FocusMeteringAction.Builder(
+                                        point,
+                                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                    )
+                                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                        .build()
+
+                                    // 3) Avvia focus+metering
+                                    val future = cam.cameraControl.startFocusAndMetering(action)
+                                    focusIndicator = offset
+                                    future.addListener({
+                                        val ok = runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
+                                        Log.d("Focus", "tap-to-focus success=$ok at $offset")
+                                    }, mainExecutor)
+
+                                    // Garantisce il ritorno da AF AUTO a CONTINUOUS_PICTURE / CONTINUOUS_VIDEO anche sugli HAL che ignorano l'auto-cancel
+                                    tapFocusResetJob?.cancel()
+                                    tapFocusResetJob = coroutineScope.launch {
+                                        kotlinx.coroutines.delay(3200L)
+                                        if (!showManualFocusSlider && !(currentIsProMode && currentProState.isManualFocus)) {
+                                            restoreContinuousAf(
+                                                cameraControl = cam.cameraControl,
+                                                isVideoLike = currentIsVideoLike
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        },
-                        modifier = Modifier
-                            .fillMaxSize()
                             .offset(shakeX, shakeY)
                             .graphicsLayer {
                                 // In modalità Lock la rotazione è ormai "cotta" dentro i
@@ -2529,17 +2750,12 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 scaleX = s
                                 scaleY = s
                             }
-                            .then(if (focusBlur > 0.dp) Modifier.blur(focusBlur) else Modifier)
+                            .then(if (focusBlur > 0.dp && !PerfTier.lowEnd) Modifier.blur(focusBlur) else Modifier)
                             .drawWithContent {
-                                val cm = ColorFilterEngine.getComposeColorMatrix(currentFilter)
-                                if (cm != null) {
-                                    val w = this.size.width
-                                    val h = this.size.height
+                                if (previewFilterPaint != null) {
                                     this.drawContext.canvas.saveLayer(
-                                        bounds = androidx.compose.ui.geometry.Rect(0f, 0f, w, h),
-                                        paint = androidx.compose.ui.graphics.Paint().apply {
-                                            colorFilter = ComposeColorFilter.colorMatrix(cm)
-                                        }
+                                        bounds = androidx.compose.ui.geometry.Rect(0f, 0f, this.size.width, this.size.height),
+                                        paint = previewFilterPaint
                                     )
                                     this.drawContent()
                                     this.drawContext.canvas.restore()
@@ -2565,6 +2781,50 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         }
                     )
 
+                    if (isEmulatorPreview) {
+                        Image(
+                            painter = painterResource(id = R.drawable.emulator_preview_sunflower),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .offset(shakeX, shakeY)
+                                .graphicsLayer {
+                                    val s = viewportScaleNow()
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                                .then(if (focusBlur > 0.dp && !PerfTier.lowEnd) Modifier.blur(focusBlur) else Modifier)
+                                .drawWithContent {
+                                    if (previewFilterPaint != null) {
+                                        this.drawContext.canvas.saveLayer(
+                                            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, this.size.width, this.size.height),
+                                            paint = previewFilterPaint
+                                        )
+                                        this.drawContent()
+                                        this.drawContext.canvas.restore()
+                                    } else {
+                                        this.drawContent()
+                                    }
+                                }
+                        )
+                    }
+
+                    focusIndicator?.let { pos ->
+                        Canvas(Modifier.fillMaxSize()) {
+                            drawCircle(
+                                color = Color.White,
+                                radius = 28.dp.toPx(),
+                                center = pos,
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+                        }
+                        LaunchedEffect(pos) {
+                            kotlinx.coroutines.delay(800)
+                            focusIndicator = null
+                        }
+                    }
+
                     FreezeFrameEffects(freezeFrame, previewViewInstance, lifecycleOwner)
                     FreezeFrameOverlay(freezeFrame, scale = viewportScaleNow)
                     PalmTimerTrigger(
@@ -2580,7 +2840,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     )
                     
                     // Active Live Filter Badge Overlay on Viewfinder
-                    if (!currentFilter.equals("normale", ignoreCase = true) && !currentFilter.equals("normal", ignoreCase = true)) {
+                    if (!isProMode && !currentFilter.equals("normale", ignoreCase = true) && !currentFilter.equals("normal", ignoreCase = true)) {
                         val activeFilterName = ColorFilterEngine.getFilterName(currentFilter)
                         val activeFilterColor = ColorFilterEngine.getFilterPreviewColor(currentFilter)
                         Box(
@@ -2638,61 +2898,48 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     // Griglia di composizione (14 stili, vedi GridOverlays.kt)
                     GridOverlay(style = gridStyle, variant = gridVariant, accentColor = accentColor, modifier = Modifier.fillMaxSize())
 
-                    // Always-active "mirino" (viewfinder/reticle) - MANDATORY
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val cx = size.width / 2
-                        val cy = size.height / 2
-                        val reticleColor = accentColor.copy(alpha = 0.85f)
-                        val strokeW = 1.5.dp.toPx()
-                        
-                        // Center dot
-                        drawCircle(
-                            color = reticleColor,
-                            radius = 2.dp.toPx(),
-                            center = Offset(cx, cy)
-                        )
-                        
-                        // Inner circle
-                        drawCircle(
-                            color = reticleColor.copy(alpha = 0.4f),
-                            radius = 16.dp.toPx(),
-                            center = Offset(cx, cy),
-                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
-                        )
-                        
-                        // Crosshair tick marks
-                        // Top line
-                        drawLine(
-                            color = reticleColor,
-                            start = Offset(cx, cy - 24.dp.toPx()),
-                            end = Offset(cx, cy - 8.dp.toPx()),
-                            strokeWidth = strokeW
-                        )
-                        // Bottom line
-                        drawLine(
-                            color = reticleColor,
-                            start = Offset(cx, cy + 8.dp.toPx()),
-                            end = Offset(cx, cy + 24.dp.toPx()),
-                            strokeWidth = strokeW
-                        )
-                        // Left line
-                        drawLine(
-                            color = reticleColor,
-                            start = Offset(cx - 24.dp.toPx(), cy),
-                            end = Offset(cx - 8.dp.toPx(), cy),
-                            strokeWidth = strokeW
-                        )
-                        // Right line
-                        drawLine(
-                            color = reticleColor,
-                            start = Offset(cx + 8.dp.toPx(), cy),
-                            end = Offset(cx + 24.dp.toPx(), cy),
-                            strokeWidth = strokeW
-                        )
+                    // Simple minimal center "+" crosshair
+                    if (!isV35Classic) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val cx = size.width / 2f
+                            val cy = size.height / 2f
+                            val arm = 10.dp.toPx()
+                            val strokeW = 1.5.dp.toPx()
+                            val shadowColor = Color.Black.copy(alpha = 0.35f)
+                            val plusColor = Color.White.copy(alpha = 0.88f)
+                            drawLine(
+                                color = shadowColor,
+                                start = Offset(cx, cy - arm),
+                                end = Offset(cx, cy + arm),
+                                strokeWidth = strokeW + 1.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = shadowColor,
+                                start = Offset(cx - arm, cy),
+                                end = Offset(cx + arm, cy),
+                                strokeWidth = strokeW + 1.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(cx, cy - arm),
+                                end = Offset(cx, cy + arm),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(cx - arm, cy),
+                                end = Offset(cx + arm, cy),
+                                strokeWidth = strokeW,
+                                cap = StrokeCap.Round
+                            )
+                        }
                     }
 
                     // Focus Peaking Colored Edges Overlay
-                    if (isFocusPeakingEnabled) {
+                    if (!isProMode && isFocusPeakingEnabled) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val w = size.width
                             val h = size.height
@@ -2903,45 +3150,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         }
                     }
 
-                    if (isStabilizationEnabled) {
-                        // 1. Sleek AI Gyroscopic Reticle Overlay
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(140.dp)
-                                .border(1.dp, accentColor.copy(alpha = 0.3f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            // Subtly animated horizontal horizon lines
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                val w = size.width
-                                val h = size.height
-                                val cy = h / 2
-                                val cx = w / 2
-                                
-                                // Left horizon wing
-                                drawLine(
-                                    color = accentColor.copy(alpha = 0.8f),
-                                    start = Offset(10.dp.toPx(), cy),
-                                    end = Offset(35.dp.toPx(), cy),
-                                    strokeWidth = 1.5.dp.toPx()
-                                )
-                                // Right horizon wing
-                                drawLine(
-                                    color = accentColor.copy(alpha = 0.8f),
-                                    start = Offset(w - 35.dp.toPx(), cy),
-                                    end = Offset(w - 10.dp.toPx(), cy),
-                                    strokeWidth = 1.5.dp.toPx()
-                                )
-                                
-                                // Precise center core
-                                drawCircle(
-                                    color = accentColor.copy(alpha = 0.9f),
-                                    radius = 3.dp.toPx()
-                                )
-                        }
-                    }
-                    }
+
 
 
 
@@ -3132,9 +3341,18 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             targetOffsetX = { it },
                             animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
                         ) + fadeOut(animationSpec = tween(200)),
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 16.dp)
+                        modifier = if (adaptiveSpec.useTabletFloatingPod) {
+                            Modifier
+                                .align(if (tabletDeckOnLeft) Alignment.CenterEnd else Alignment.CenterStart)
+                                .padding(
+                                    start = if (tabletDeckOnLeft) 0.dp else 16.dp,
+                                    end = if (tabletDeckOnLeft) 16.dp else 0.dp
+                                )
+                        } else {
+                            Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 16.dp)
+                        }
                     ) {
                         val expState = camera?.cameraInfo?.exposureState
                         val expRange = expState?.exposureCompensationRange
@@ -3207,7 +3425,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         }
                         isTimelapseMode -> trans("TIMELAPSE", "TIMELAPSE", "INTERVALLE", "ZEITRAFFER", "LAPSO DE TIEMPO", "ТАЙМЛАПС")
                         isSlowMoMode -> trans("SLOW-MO", "SLOW-MO", "RALENTI", "ZEITLUPE", "CÁMARA LENTA", "ЗАМЕДЛЕННАЯ") + " $selectedSlowMoResolution ${selectedSlowMoFps}FPS"
-                        isProMode -> trans("PRO", "PRO", "PRO", "PRO", "PRO", "ПРО") + " • $selectedMegapixels • $effectiveAspectRatio"
+                        isProMode -> null
                         isPhotoMode -> trans("PHOTO", "FOTO", "PHOTO", "FOTO", "FOTO", "ФОТО") + " • $selectedMegapixels • $selectedAspectRatio"
                         else -> null
                     }
@@ -3562,12 +3780,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 .background(recordBg, CircleShape)
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = recordingPulseAlpha))
-                            )
+                            RecordingPulseDot()
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = recText,
@@ -3706,43 +3919,70 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         }
                     }
 
-                    // Focus Square Overlay (Modern with professional look and tick marks)
-                    if (isFocusSquareVisible && focusPoint != null) {
-                        val sizeDp = 70.dp
-                        val color = accentColor
-                        Box(
+
+
+                    // Crosshair Reticle in center of viewfinder (V3.5 classic keeps its own reticle; standard uses the minimal "+" above)
+                    if (isV35Classic) {
+                        V35CrosshairReticle(
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+
+                    // Overlay mirino cameraXP v3.5 (badge stato in alto a destra + lente/zoom in basso)
+                    if (isV35Classic && !isSettingsMode) {
+                        val v35ModeLabel = when {
+                            isLockMode -> "LOCK"
+                            isTimelapseMode -> "TIMELAPSE"
+                            isSlowMoMode -> "SLOW MO"
+                            isVideoMode -> "VIDEO"
+                            isNightMode -> "NIGHT"
+                            isDocumentMode -> "DOC"
+                            isQrMode -> "QR"
+                            is360Mode -> "360"
+                            else -> "PHOTO"
+                        }
+                        val v35DetailLabel = when {
+                            isLockMode -> "1080P"
+                            isSlowMoMode -> "${selectedSlowMoFps}FPS"
+                            isVideoMode || isTimelapseMode -> selectedResolution
+                            isQrMode -> "SCAN"
+                            is360Mode -> "PANO"
+                            else -> selectedMegapixels
+                        }
+                        V35StatusBadge(
+                            modeText = v35ModeLabel,
+                            detailText = v35DetailLabel,
+                            selectedAspectRatio = selectedAspectRatio,
+                            onAspectRatioSelect = { ratio ->
+                                selectedAspectRatio = ratio
+                                CameraPreferences.setAspectRatio(context, ratio)
+                            },
                             modifier = Modifier
-                                .offset(
-                                    x = with(LocalDensity.current) { focusPoint!!.x.toDp() - sizeDp / 2 },
-                                    y = with(LocalDensity.current) { focusPoint!!.y.toDp() - sizeDp / 2 }
-                                )
-                                .size(sizeDp)
-                                .graphicsLayer {
-                                    scaleX = focusSquareScale.value
-                                    scaleY = focusSquareScale.value
-                                    alpha = focusSquareAlpha.value
-                                }
-                                .border(1.5.dp, color, RoundedCornerShape(4.dp))
-                        ) {
-                            // Small focus dot/tick inside center
-                            Box(
+                                .align(Alignment.TopEnd)
+                                .padding(top = 12.dp, end = 14.dp)
+                        )
+
+                        val showV35LensOverlay = !isDocumentMode && !isQrMode && !is360Mode &&
+                            !(showAiPoseOverlay && (aiPoseAdvice != null || isAiPoseAnalyzing))
+                        if (showV35LensOverlay) {
+                            val matchedLensLabel = lensList.lastOrNull { zoomRatio >= it.baseZoom - 0.05f }?.label
+                                ?: selectedLens?.label
+                            val maxOptical = lensList.maxOfOrNull { it.baseZoom } ?: 1f
+                            val lensTitle = v35PhysicalLensTitle(
+                                isFrontCamera = isFrontCamera,
+                                matchedLensLabel = matchedLensLabel,
+                                zoomRatio = zoomRatio,
+                                maxOpticalZoom = maxOptical
+                            )
+                            V35LensZoomOverlay(
+                                lensTitle = lensTitle,
+                                zoomRatio = zoomRatio,
                                 modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(6.dp)
-                                    .background(color, CircleShape)
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 14.dp)
                             )
                         }
                     }
-
-                    // Crosshair Reticle in center of viewfinder
-                    Icon(
-                        imageVector = Icons.Default.FilterCenterFocus,
-                        contentDescription = "Crosshair Reticle",
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(28.dp)
-                    )
 
 
                     // AI Scene Scan: griglia dei terzi, livella, riquadro del soggetto con etichetta
@@ -3837,83 +4077,81 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             // 2. FLOATING CONTROLS OVERLAY (Adaptive across Phone, Tablet, Tabletop & Book Foldables)
             if (!isSettingsMode) {
                 val topBarBlock: @Composable (Modifier) -> Unit = { barMod ->
-                    TopControlsBar(
+                    val isVideoLike = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode
+                    val flashActive = if (isVideoLike) isTorchOn else flashMode != ImageCapture.FLASH_MODE_OFF
+                    val flashIcon = if (isVideoLike) {
+                        if (isTorchOn) Icons.Default.FlashOn else Icons.Default.FlashOff
+                    } else {
+                        when (flashMode) {
+                            ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
+                            ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+                            else -> Icons.Default.FlashOff
+                        }
+                    }
+                    val aspectOrder = listOf("3:4", "1:1", "9:16", "Full")
+                    val topBarGlassMod = when {
+                        isProMode -> Modifier
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                        isChristmasTheme -> Modifier
+                            .clip(CircleShape)
+                            .background(XmasCard, CircleShape)
+                            .christmasCandyCaneBorder(width = 2.dp, shape = CircleShape, stripePeriod = 16.dp)
+                        effectiveVisualStyle == "opaque" -> Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xFF101014), CircleShape)
+                            .border(2.dp, accentColor, CircleShape)
+                        effectiveVisualStyle == "disabled" -> Modifier
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                            .border(1.dp, Color.White.copy(alpha = 0.15f), CircleShape)
+                        effectiveVisualStyle == "classic" -> Modifier
+                            .clip(CircleShape)
+                            .background(V35ClassicTokens.PureBlack, CircleShape)
+                        else -> Modifier.liquidGlassBottomCard(
+                            hazeState = hazeState,
+                            shape = CircleShape
+                        )
+                    }
+                    GlassCameraBar(
+                        grid = QuickControl(
+                            label = "Guides",
+                            icon = Icons.Default.Grid3x3,
+                            active = showGrid,
+                            onClick = { showGridPicker = !showGridPicker }
+                        ),
+                        flash = QuickControl(
+                            label = if (isVideoLike) "Torch" else "Flash",
+                            icon = flashIcon,
+                            active = flashActive,
+                            onClick = {
+                                flashChangeCounter++
+                                if (isVideoLike) {
+                                    isTorchOn = !isTorchOn
+                                    camera?.cameraControl?.enableTorch(isTorchOn)
+                                } else {
+                                    flashMode = when (flashMode) {
+                                        ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
+                                        ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
+                                        else -> ImageCapture.FLASH_MODE_OFF
+                                    }
+                                    CameraPreferences.setFlashMode(context, flashMode)
+                                }
+                            }
+                        ),
+                        aspectLabel = selectedAspectRatio,
+                        onAspect = {
+                            val idx = aspectOrder.indexOf(selectedAspectRatio)
+                            val next = aspectOrder[(idx + 1) % aspectOrder.size]
+                            selectedAspectRatio = next
+                            CameraPreferences.setAspectRatio(context, next)
+                        },
+                        hdr = null,
+                        onMore = { showQuickPanel = true },
+                        accent = accentColor,
                         modifier = barMod,
-                        showGrid = showGrid,
-                        onGridToggle = { showGridPicker = !showGridPicker },
-                        isVideoMode = isVideoMode,
-                        isTimelapseMode = isTimelapseMode,
-                        isSlowMoMode = isSlowMoMode,
-                        isTorchOn = isTorchOn,
-                        flashMode = flashMode,
-                        onFlashToggle = {
-                            flashChangeCounter++
-                            if (isVideoMode || isTimelapseMode || isSlowMoMode) {
-                                isTorchOn = !isTorchOn
-                                camera?.cameraControl?.enableTorch(isTorchOn)
-                            } else {
-                                flashMode = when (flashMode) {
-                                    ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
-                                    ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
-                                    else -> ImageCapture.FLASH_MODE_OFF
-                                }
-                                CameraPreferences.setFlashMode(context, flashMode)
-                            }
-                        },
-                        showExposureSlider = showExposureSlider,
-                        onExposureToggle = { showExposureSlider = !showExposureSlider },
-                        showColorFilterSelector = showColorFilterSelector,
-                        onColorFilterToggle = {
-                            if (showColorFilterSelector) {
-                                showColorFilterSelector = false
-                            } else {
-                                showColorFilterSelector = true
-                                showModeMenuPanel = false
-                            }
-                        },
-                        isStabilizationEnabled = isStabilizationEnabled,
-                        onStabilizationToggle = {
-                            isStabilizationEnabled = !isStabilizationEnabled
-                            CameraPreferences.setStabilizationEnabled(context, isStabilizationEnabled)
-                            Toast.makeText(context, stabilizationStatusText(stabCaps, isStabilizationEnabled), Toast.LENGTH_LONG).show()
-                        },
-                        isLockMode = isLockMode,
-                        isWatermarkEnabled = isWatermarkEnabled,
-                        onWatermarkToggle = {
-                            isWatermarkEnabled = !isWatermarkEnabled
-                            CameraPreferences.setWatermarkEnabled(context, isWatermarkEnabled)
-                        },
-                        selectedMegapixels = selectedMegapixels,
-                        onMegapixelsSelect = {
-                            selectedMegapixels = it
-                            CameraPreferences.setMegapixels(context, it)
-                        },
-                        selectedAspectRatio = selectedAspectRatio,
-                        onAspectRatioSelect = {
-                            selectedAspectRatio = it
-                            CameraPreferences.setAspectRatio(context, it)
-                        },
-                        megapixelsOptions = megapixelsOptions,
-                        visualStyleEffect = effectiveVisualStyle,
-                        onVisualStyleToggle = {
-                            if (isChristmasTheme) {
-                                isChristmasTheme = false
-                                CameraPreferences.setChristmasThemeEnabled(context, false)
-                                visualStyleEffect = "liquid_glass"
-                            } else {
-                                visualStyleEffect = when (visualStyleEffect) {
-                                    "liquid_glass" -> "opaque"
-                                    "opaque" -> "disabled"
-                                    else -> "liquid_glass"
-                                }
-                            }
-                            CameraPreferences.setVisualStyle(context, visualStyleEffect)
-                        },
-                        accentColor = accentColor,
-                        isProMode = isProMode,
-                        isChristmasTheme = isChristmasTheme,
-                        hazeState = hazeState,
-                        trans = ::trans
+                        glassModifier = topBarGlassMod
                     )
                 }
 
@@ -3936,11 +4174,20 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .onGloballyPositioned { coords ->
+                                        val pos = coords.positionInRoot()
+                                        modeTrayAnchorInRoot = Offset(
+                                            pos.x + coords.size.width / 2f,
+                                            pos.y + coords.size.height / 2f
+                                        )
+                                    }
                                     .clip(CircleShape)
                                     .clickable {
                                         if (showModeMenuPanel) {
-                                            showModeMenuPanel = false
+                                            trayDismissTrigger++
                                         } else {
+                                            lastTrayOpenedByFilter = false
+                                            trayDismissTrigger = 0
                                             showModeMenuPanel = true
                                             showColorFilterSelector = false
                                         }
@@ -3956,6 +4203,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                 .clip(CircleShape)
                                                 .background(if (isModeActive) accentColor.copy(alpha = 0.28f) else XmasCard)
                                                 .christmasCandyCaneBorder(width = 1.8.dp, shape = CircleShape, stripePeriod = 10.dp)
+                                            effectiveVisualStyle == "classic" -> Modifier
+                                                .clip(CircleShape)
+                                                .background(if (isModeActive) accentColor else NostalgiaStyle.SurfaceDark, CircleShape)
+                                                .border(1.dp, if (isModeActive) Color.Transparent else NostalgiaStyle.SubtleBorder, CircleShape)
                                             else -> Modifier
                                                 .clip(CircleShape)
                                                 .background(if (isModeActive) accentColor.copy(alpha = 0.3f) else Color.Black.copy(alpha = 0.6f))
@@ -3967,7 +4218,11 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 Icon(
                                     imageVector = Icons.Default.Camera,
                                     contentDescription = trans("Modes Panel", "Pannello Modalità", "Panneau Modes", "Modus-Panel", "Panel Modos", "Панель режимов"),
-                                    tint = if (isModeActive) accentColor else Color.White,
+                                    tint = when {
+                                        effectiveVisualStyle == "classic" && isModeActive -> NostalgiaStyle.PureBlack
+                                        isModeActive -> accentColor
+                                        else -> Color.White
+                                    },
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -3997,11 +4252,20 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .onGloballyPositioned { coords ->
+                                        val pos = coords.positionInRoot()
+                                        filterTrayAnchorInRoot = Offset(
+                                            pos.x + coords.size.width / 2f,
+                                            pos.y + coords.size.height / 2f
+                                        )
+                                    }
                                     .clip(CircleShape)
                                     .clickable {
                                         if (showColorFilterSelector) {
-                                            showColorFilterSelector = false
+                                            trayDismissTrigger++
                                         } else {
+                                            lastTrayOpenedByFilter = true
+                                            trayDismissTrigger = 0
                                             showColorFilterSelector = true
                                             showModeMenuPanel = false
                                         }
@@ -4017,6 +4281,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                 .clip(CircleShape)
                                                 .background(if (isFilterActive) accentColor.copy(alpha = 0.28f) else XmasCard)
                                                 .christmasCandyCaneBorder(width = 1.8.dp, shape = CircleShape, stripePeriod = 10.dp)
+                                            effectiveVisualStyle == "classic" -> Modifier
+                                                .clip(CircleShape)
+                                                .background(if (isFilterActive) accentColor else NostalgiaStyle.SurfaceDark, CircleShape)
+                                                .border(1.dp, if (isFilterActive) Color.Transparent else NostalgiaStyle.SubtleBorder, CircleShape)
                                             else -> Modifier
                                                 .clip(CircleShape)
                                                 .background(
@@ -4034,7 +4302,11 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 Icon(
                                     imageVector = Icons.Default.Palette,
                                     contentDescription = trans("Color Filters", "Filtri Colore", "Filtres Couleur", "Farbfilter", "Filtros Color", "Цветовые фильтры"),
-                                    tint = if (isFilterActive) accentColor else Color.White,
+                                    tint = when {
+                                        effectiveVisualStyle == "classic" && isFilterActive -> NostalgiaStyle.PureBlack
+                                        isFilterActive -> accentColor
+                                        else -> Color.White
+                                    },
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -4068,22 +4340,26 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         onSelectLens = { idx, targetZoom ->
                             if (!isFrontCamera && cameraLabelsAndZooms.isNotEmpty()) {
                                 selectedCameraIndex = idx
-                            }
-                            targetZoomRatio = targetZoom
-                            val cam = camera
-                            if (cam != null) {
-                                val zs = cam.cameraInfo.zoomState.value
-                                val target = targetZoom.coerceIn(
-                                    zs?.minZoomRatio ?: 1f,
-                                    zs?.maxZoomRatio ?: targetZoom
-                                )
-                                cam.cameraControl.setZoomRatio(target)
+                                targetZoomRatio = targetZoom
+                                lensList.getOrNull(idx)?.let { onLensSelected(it) }
+                            } else {
+                                targetZoomRatio = targetZoom
+                                val cam = camera
+                                if (cam != null) {
+                                    val zs = cam.cameraInfo.zoomState.value
+                                    val target = targetZoom.coerceIn(
+                                        zs?.minZoomRatio ?: 1f,
+                                        zs?.maxZoomRatio ?: targetZoom
+                                    )
+                                    cam.cameraControl.setZoomRatio(target)
+                                }
                             }
                         },
                         onZoom15x = { targetZoomRatio = 15f },
                         onZoom50x = { targetZoomRatio = 50f },
                         showPresets = !isFrontCamera,
-                        isChristmasTheme = isChristmasTheme
+                        isChristmasTheme = isChristmasTheme,
+                        visualStyleEffect = effectiveVisualStyle
                     )
                 }
 
@@ -4160,8 +4436,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                             when {
                                                 isProMode -> Modifier
                                                     .clip(CircleShape)
-                                                    .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                                                    .border(1.dp, ProMetalRim, CircleShape)
+                                                    .background(Color(0xFF1F1F1D))
+                                                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
                                                 effectiveVisualStyle == "liquid_glass" -> Modifier.liquidGlassCircleButton(
                                                     isActive = false,
                                                     hazeState = hazeState
@@ -4170,6 +4446,10 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                     .clip(CircleShape)
                                                     .background(XmasCard, CircleShape)
                                                     .christmasCandyCaneBorder(width = 1.8.dp, shape = CircleShape, stripePeriod = 10.dp)
+                                                effectiveVisualStyle == "classic" -> Modifier
+                                                    .clip(CircleShape)
+                                                    .background(NostalgiaStyle.SurfaceDark, CircleShape)
+                                                    .border(1.dp, NostalgiaStyle.SubtleBorder, CircleShape)
                                                 else -> Modifier
                                                     .clip(CircleShape)
                                                     .background(Color.White.copy(0.12f), CircleShape)
@@ -4286,8 +4566,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                 when {
                                                     isProMode -> Modifier
                                                         .clip(CircleShape)
-                                                        .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                                                        .border(1.dp, if (isSettingsActive) accentColor else ProMetalRim, CircleShape)
+                                                        .background(Color(0xFF1F1F1D))
+                                                        .border(1.dp, if (isSettingsActive) ProActiveYellow else Color.White.copy(alpha = 0.16f), CircleShape)
                                                     effectiveVisualStyle == "liquid_glass" -> Modifier.liquidGlassCircleButton(
                                                         isActive = isSettingsActive,
                                                         activeColor = accentColor,
@@ -4300,6 +4580,17 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                             CircleShape
                                                         )
                                                         .christmasCandyCaneBorder(width = 1.8.dp, shape = CircleShape, stripePeriod = 10.dp)
+                                                    effectiveVisualStyle == "classic" -> Modifier
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (isSettingsActive) accentColor else NostalgiaStyle.SurfaceDark,
+                                                            CircleShape
+                                                        )
+                                                        .border(
+                                                            1.dp,
+                                                            if (isSettingsActive) Color.Transparent else NostalgiaStyle.SubtleBorder,
+                                                            CircleShape
+                                                        )
                                                     else -> Modifier
                                                         .clip(CircleShape)
                                                         .background(
@@ -4312,7 +4603,12 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                         Icon(
                                             imageVector = Icons.Default.Settings,
                                             contentDescription = "Impostazioni",
-                                            tint = if (isSettingsActive) accentColor else Color.White
+                                            tint = when {
+                                                effectiveVisualStyle == "classic" && isSettingsActive -> NostalgiaStyle.PureBlack
+                                                isProMode && isSettingsActive -> ProActiveYellow
+                                                isSettingsActive -> accentColor
+                                                else -> Color.White
+                                            }
                                         )
                                     }
                                 }
@@ -4358,6 +4654,17 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                             CircleShape
                                                         )
                                                         .christmasCandyCaneBorder(width = 1.8.dp, shape = CircleShape, stripePeriod = 10.dp)
+                                                    effectiveVisualStyle == "classic" -> Modifier
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (isFrontCamera) accentColor else NostalgiaStyle.SurfaceDark,
+                                                            CircleShape
+                                                        )
+                                                        .border(
+                                                            1.dp,
+                                                            if (isFrontCamera) Color.Transparent else NostalgiaStyle.SubtleBorder,
+                                                            CircleShape
+                                                        )
                                                     else -> Modifier
                                                         .clip(CircleShape)
                                                         .background(
@@ -4387,11 +4694,285 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     }
                 }
 
+                val applyCameraModeSelection: (String) -> Unit = { modeKey ->
+                    isNightMode = false
+                    isProMode = false
+                    isProEntering = false
+                    isVideoMode = false
+                    isTimelapseMode = false
+                    isSlowMoMode = false
+                    isLockMode = false
+                    isDocumentMode = false
+                    isQrMode = false
+                    is360Mode = false
+                    proState = ProModeState()
+                    showManualFocusSlider = false
+                    sphere.cancel()
+                    qrActiveResult = null
+                    when (modeKey) {
+                        "night" -> { isNightMode = true; isFrontCamera = false }
+                        "pro" -> {
+                            isProMode = true
+                            isProEntering = true
+                            isFrontCamera = false
+                            showExposureSlider = false
+                            if (targetZoomRatio > 2f) targetZoomRatio = 2f
+                        }
+                        "video" -> isVideoMode = true
+                        "lock" -> {
+                            isLockMode = true
+                            isVideoMode = true
+                            isFrontCamera = false
+                            selectedResolution = "1080p"
+                            selectedFps = 60
+                            showVideoSettingsPanel = false
+                        }
+                        "timelapse" -> { isTimelapseMode = true; isFrontCamera = false }
+                        "slowmo" -> { isSlowMoMode = true; isFrontCamera = false }
+                        "document" -> { isDocumentMode = true; isFrontCamera = false }
+                        "qr" -> { isQrMode = true; isFrontCamera = false }
+                        "view360" -> { is360Mode = true; isFrontCamera = false }
+                    }
+                    trayDismissTrigger = 0
+                    showModeMenuPanel = false
+                    showColorFilterSelector = false
+                }
+
+                val v35TopBarBlock: @Composable (Modifier) -> Unit = { barMod ->
+                    V35TopBar(
+                        modifier = barMod,
+                        showGrid = showGrid,
+                        onGridToggle = { showGridPicker = !showGridPicker },
+                        isVideoLike = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode,
+                        isTorchOn = isTorchOn,
+                        flashMode = flashMode,
+                        onFlashToggle = {
+                            flashChangeCounter++
+                            if (isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode) {
+                                isTorchOn = !isTorchOn
+                                camera?.cameraControl?.enableTorch(isTorchOn)
+                            } else {
+                                flashMode = when (flashMode) {
+                                    ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
+                                    ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
+                                    else -> ImageCapture.FLASH_MODE_OFF
+                                }
+                                CameraPreferences.setFlashMode(context, flashMode)
+                            }
+                        },
+                        showExposureSlider = showExposureSlider,
+                        onExposureToggle = { showExposureSlider = !showExposureSlider },
+                        isFilterActive = showColorFilterSelector || (!currentFilter.equals("Normale", ignoreCase = true)),
+                        onFilterButtonPositioned = { filterTrayAnchorInRoot = it },
+                        onColorFilterToggle = {
+                            if (showColorFilterSelector) {
+                                trayDismissTrigger++
+                            } else {
+                                lastTrayOpenedByFilter = true
+                                trayDismissTrigger = 0
+                                showColorFilterSelector = true
+                                showModeMenuPanel = false
+                            }
+                        },
+                        isStabilizationEnabled = isStabilizationEnabled,
+                        isLockMode = isLockMode,
+                        onStabilizationToggle = {
+                            isStabilizationEnabled = !isStabilizationEnabled
+                            CameraPreferences.setStabilizationEnabled(context, isStabilizationEnabled)
+                            Toast.makeText(context, stabilizationStatusText(stabCaps, isStabilizationEnabled), Toast.LENGTH_LONG).show()
+                        },
+                        canShowFrontCameraButton = canShowFrontCameraButton && !isCapturing && !isProcessingVideo && !isRecording,
+                        isFrontCamera = isFrontCamera,
+                        onFlipCamera = {
+                            modeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            isFrontCamera = !isFrontCamera
+                            targetZoomRatio = 1.0f
+                            isTorchOn = false
+                            showVideoSettingsPanel = false
+                        },
+                        selectedAspectRatio = selectedAspectRatio,
+                        onAspectRatioSelect = { ratio ->
+                            selectedAspectRatio = ratio
+                            CameraPreferences.setAspectRatio(context, ratio)
+                        },
+                        isAiFramingActive = isFramingBusy,
+                        onAiFramingToggle = { sceneFraming.toggle() },
+                        onVisualStyleCycle = {
+                            visualStyleEffect = "liquid_glass"
+                            CameraPreferences.setVisualStyle(context, visualStyleEffect)
+                        }
+                    )
+                }
+
+                val v35BottomDeckBlock: @Composable (Modifier) -> Unit = { deckMod ->
+                    val v35LensPills = if (isFrontCamera) {
+                        listOf("1x" to 1.0f, "2x" to 2.0f)
+                    } else if (cameraLabelsAndZooms.isNotEmpty()) {
+                        cameraLabelsAndZooms.map { v35ShortLensLabel(it.first) to it.second }
+                    } else {
+                        listOf("W" to 1.0f)
+                    }
+                    val v35SelectedLensIdx = if (isFrontCamera) {
+                        if (zoomRatio >= 1.75f) 1 else 0
+                    } else {
+                        selectedCameraIndex.coerceIn(0, (v35LensPills.size - 1).coerceAtLeast(0))
+                    }
+                    val v35QuickZooms = remember(minZoomRatio, maxZoomRatio, isFrontCamera) {
+                        v35BuildQuickZooms(minZoomRatio, maxZoomRatio, isFrontCamera)
+                    }
+                    val activeModeKey = when {
+                        isNightMode -> "night"
+                        isLockMode -> "lock"
+                        isSlowMoMode -> "slowmo"
+                        isTimelapseMode -> "timelapse"
+                        isVideoMode -> "video"
+                        isProMode -> "pro"
+                        isDocumentMode -> "document"
+                        isQrMode -> "qr"
+                        is360Mode -> "view360"
+                        else -> "photo"
+                    }
+                    val activeModeIdx = V35DefaultModes.indexOfFirst { it.key == activeModeKey }.coerceAtLeast(0)
+                    val isVideoLike = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode
+
+                    Column(
+                        modifier = deckMod
+                            .fillMaxWidth()
+                            .background(V35ClassicTokens.PureBlack)
+                            .padding(top = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        V35LensAndZoomRow(
+                            lenses = v35LensPills,
+                            selectedLensIndex = v35SelectedLensIdx,
+                            onSelectLens = { idx, targetZoom ->
+                                if (!isFrontCamera && cameraLabelsAndZooms.isNotEmpty()) {
+                                    selectedCameraIndex = idx
+                                    targetZoomRatio = targetZoom
+                                    lensList.getOrNull(idx)?.let { onLensSelected(it) }
+                                } else {
+                                    targetZoomRatio = targetZoom
+                                    val cam = camera
+                                    if (cam != null) {
+                                        val zs = cam.cameraInfo.zoomState.value
+                                        val target = targetZoom.coerceIn(
+                                            zs?.minZoomRatio ?: 1f,
+                                            zs?.maxZoomRatio ?: targetZoom
+                                        )
+                                        cam.cameraControl.setZoomRatio(target)
+                                    }
+                                }
+                            },
+                            quickZooms = v35QuickZooms,
+                            currentZoom = zoomRatio,
+                            onSelectZoom = { z ->
+                                targetZoomRatio = if (isFrontCamera) {
+                                    z.coerceIn(1f, 2f)
+                                } else {
+                                    z.coerceIn(minZoomRatio, maxZoomRatio)
+                                }
+                            },
+                            enabled = !isProcessingVideo
+                        )
+
+                        V35ZoomRuler(
+                            zoomRatio = zoomRatio,
+                            minZoomRatio = minZoomRatio,
+                            maxZoomRatio = if (isFrontCamera) 2f else maxZoomRatio,
+                            onZoomChange = { scale ->
+                                targetZoomRatio = if (isFrontCamera) scale.coerceIn(1f, 2f) else scale
+                            },
+                            onDraggingChange = { dragging -> isZoomDragging = dragging }
+                        )
+
+                        V35ModeTabsRow(
+                            modes = V35DefaultModes.map { it.label },
+                            selectedIndex = activeModeIdx,
+                            onSelectMode = { index ->
+                                if (!isRecording && !isProcessingVideo) {
+                                    modeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    applyCameraModeSelection(V35DefaultModes[index].key)
+                                }
+                            }
+                        )
+
+                        V35BottomShutterDeck(
+                            lastCapturedPhoto = lastCapturedPhoto,
+                            onGalleryClick = {
+                                if (lastCapturedPhoto != null) {
+                                    if (lastCapturedVideoUri != null) {
+                                        capturedVideoUri = lastCapturedVideoUri
+                                        capturedImage = null
+                                    } else {
+                                        capturedImage = lastCapturedPhoto
+                                        capturedVideoUri = null
+                                    }
+                                } else {
+                                    showAppGallery = true
+                                }
+                            },
+                            onGalleryPositioned = { center -> galleryOffset = center },
+                            onShutterClick = {
+                                if (isVideoLike) {
+                                    handleVideoRecordToggle(
+                                        context = context,
+                                        videoCapture = videoCapture,
+                                        isRecording = isRecording,
+                                        activeRecording = activeRecording,
+                                        isLockMode = isLockMode,
+                                        isTimelapseMode = isTimelapseMode,
+                                        isSlowMoMode = isSlowMoMode,
+                                        selectedSlowMoFps = selectedSlowMoFps,
+                                        coroutineScope = coroutineScope,
+                                        onRecordingStateChange = { rec, recObj ->
+                                            isRecording = rec
+                                            activeRecording = recObj
+                                        },
+                                        onProcessingChange = { isProcessingVideo = it },
+                                        onVideoSaved = { uri, thumb ->
+                                            lastCapturedVideoUri = uri
+                                            if (thumb != null) lastCapturedPhoto = thumb
+                                            islandSavedThumbnail = thumb
+                                            islandSavedIsVideo = true
+                                            isIslandSavedVisible = true
+                                        }
+                                    )
+                                } else if (selfTimerSeconds > 0) {
+                                    if (timerCountdown == null) {
+                                        timerTotalSeconds = selfTimerSeconds
+                                        timerCountdown = selfTimerSeconds
+                                    } else {
+                                        timerCountdown = null
+                                    }
+                                } else {
+                                    triggerShutter()
+                                }
+                            },
+                            shutterEnabled = !isProcessingVideo && (!isCapturing || isVideoLike),
+                            isVideoLike = isVideoLike,
+                            isRecording = isRecording,
+                            isProcessing = isProcessingVideo || isExposingNight,
+                            onSettingsClick = { isSettingsMode = !isSettingsMode },
+                            settingsEnabled = !isProcessingVideo && !isRecording,
+                            settingsBadge = {
+                                UpdateExclamationBadge(
+                                    visible = isUpdateAvailable,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 2.dp, y = (-2).dp)
+                                )
+                            }
+                        )
+                    }
+                }
+
                 Box(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     val bottomCardShape = when {
                         isProMode -> RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+                        effectiveVisualStyle == "classic" -> androidx.compose.ui.graphics.RectangleShape
+                        adaptiveSpec.useTabletFloatingPod -> RoundedCornerShape(30.dp)
                         adaptiveSpec.useSideCameraSplit -> RoundedCornerShape(30.dp)
                         adaptiveSpec.isLargeScreen -> RoundedCornerShape(32.dp)
                         else -> RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp)
@@ -4399,8 +4980,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     val bottomCardMod = when {
                         isProMode -> Modifier
                             .fillMaxWidth()
-                            .clip(bottomCardShape)
-                            .cameraLeatherSurface(showTopBezel = true, showStitching = true, showBottomStitching = true)
+                            .background(Color.Black)
                         isChristmasTheme -> Modifier
                             .fillMaxWidth()
                             .clip(bottomCardShape)
@@ -4416,6 +4996,9 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                             .clip(bottomCardShape)
                             .background(Color.Black.copy(alpha = 0.55f), bottomCardShape)
                             .border(1.dp, Color.White.copy(alpha = 0.15f), bottomCardShape)
+                        effectiveVisualStyle == "classic" -> Modifier
+                            .fillMaxWidth()
+                            .background(V35ClassicTokens.PureBlack)
                         else -> Modifier
                             .fillMaxWidth()
                             .liquidGlassBottomCard(
@@ -4425,6 +5008,231 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     }
 
                     when {
+                        adaptiveSpec.useTabletFloatingPod -> {
+                            if (isProMode) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 56.dp),
+                                    contentAlignment = Alignment.TopCenter
+                                ) {
+                                    topBarBlock(Modifier.widthIn(max = 520.dp))
+                                }
+                            } else {
+                                val tabletLensPills = if (isFrontCamera) {
+                                    listOf("1x" to 1.0f, "2x" to 2.0f)
+                                } else if (cameraLabelsAndZooms.isNotEmpty()) {
+                                    cameraLabelsAndZooms
+                                } else {
+                                    listOf("W" to 1.0f)
+                                }
+                                val tabletSelectedLensIdx = if (isFrontCamera) {
+                                    if (zoomRatio >= 1.75f) 1 else 0
+                                } else if (cameraLabelsAndZooms.isNotEmpty()) {
+                                    selectedCameraIndex.coerceIn(0, (tabletLensPills.size - 1).coerceAtLeast(0))
+                                } else {
+                                    0
+                                }
+                                val isTabletModeActive = showModeMenuPanel || isNightMode || isProMode ||
+                                    isTimelapseMode || isSlowMoMode || isLockMode || isDocumentMode ||
+                                    isQrMode || is360Mode
+                                val isTabletFilterActive = showColorFilterSelector ||
+                                    (!currentFilter.equals("Normale", ignoreCase = true))
+                                val isTabletVideoLike = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode
+
+                                TabletFloatingCameraDeck(
+                                    deckOnLeft = tabletDeckOnLeft,
+                                    onToggleDeckSide = {
+                                        modeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val next = !tabletDeckOnLeft
+                                        tabletDeckOnLeft = next
+                                        CameraPreferences.setTabletDeckOnLeft(context, next)
+                                    },
+                                    isCompactHeight = adaptiveSpec.maxHeight < 640.dp,
+                                    podModifier = bottomCardMod,
+                                    accentColor = accentColor,
+                                    visualStyleEffect = effectiveVisualStyle,
+                                    isChristmasTheme = isChristmasTheme,
+                                    isProMode = isProMode,
+                                    hazeState = hazeState,
+                                    isModeActive = isTabletModeActive,
+                                    isFilterActive = isTabletFilterActive,
+                                    onModeAnchorPositioned = { modeTrayAnchorInRoot = it },
+                                    onFilterAnchorPositioned = { filterTrayAnchorInRoot = it },
+                                    onModeClick = {
+                                        if (showModeMenuPanel) {
+                                            trayDismissTrigger++
+                                        } else {
+                                            lastTrayOpenedByFilter = false
+                                            trayDismissTrigger = 0
+                                            showModeMenuPanel = true
+                                            showColorFilterSelector = false
+                                        }
+                                    },
+                                    onFilterClick = {
+                                        if (showColorFilterSelector) {
+                                            trayDismissTrigger++
+                                        } else {
+                                            lastTrayOpenedByFilter = true
+                                            trayDismissTrigger = 0
+                                            showColorFilterSelector = true
+                                            showModeMenuPanel = false
+                                        }
+                                    },
+                                    lensPills = tabletLensPills,
+                                    currentSelectedLensIdx = tabletSelectedLensIdx,
+                                    onSelectLens = { idx, targetZoom ->
+                                        if (!isFrontCamera && cameraLabelsAndZooms.isNotEmpty()) {
+                                            selectedCameraIndex = idx
+                                            targetZoomRatio = targetZoom
+                                            lensList.getOrNull(idx)?.let { onLensSelected(it) }
+                                        } else {
+                                            targetZoomRatio = targetZoom
+                                            val cam = camera
+                                            if (cam != null) {
+                                                val zs = cam.cameraInfo.zoomState.value
+                                                val target = targetZoom.coerceIn(
+                                                    zs?.minZoomRatio ?: 1f,
+                                                    zs?.maxZoomRatio ?: targetZoom
+                                                )
+                                                cam.cameraControl.setZoomRatio(target)
+                                            }
+                                        }
+                                    },
+                                    zoomRatio = zoomRatio,
+                                    minZoomRatio = minZoomRatio,
+                                    maxZoomRatio = maxZoomRatio,
+                                    showZoomPresets = !isFrontCamera,
+                                    onZoomChange = { scale ->
+                                        targetZoomRatio = if (isFrontCamera) scale.coerceIn(1f, 2f) else scale
+                                    },
+                                    onZoomDraggingChange = { isDragging -> isZoomDragging = isDragging },
+                                    onZoom15x = { targetZoomRatio = 15f },
+                                    onZoom50x = { targetZoomRatio = 50f },
+                                    canShowFrontCameraButton = canShowFrontCameraButton,
+                                    isFrontCamera = isFrontCamera,
+                                    isFlipEnabled = !isCapturing && !isProcessingVideo && !isRecording,
+                                    onFlipCamera = {
+                                        modeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        isFrontCamera = !isFrontCamera
+                                        targetZoomRatio = 1.0f
+                                        isTorchOn = false
+                                        showVideoSettingsPanel = false
+                                    },
+                                    isSettingsActive = isSettingsMode,
+                                    isSettingsEnabled = !isProcessingVideo && !isRecording,
+                                    onSettingsClick = { isSettingsMode = !isSettingsMode },
+                                    settingsBadge = {
+                                        UpdateExclamationBadge(
+                                            visible = isUpdateAvailable,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .offset(x = 2.dp, y = (-2).dp)
+                                        )
+                                    },
+                                    lastCapturedPhoto = lastCapturedPhoto,
+                                    isGalleryEnabled = !isProcessingVideo && !isRecording,
+                                    onGalleryClick = {
+                                        if (lastCapturedPhoto != null) {
+                                            if (lastCapturedVideoUri != null) {
+                                                capturedVideoUri = lastCapturedVideoUri
+                                                capturedImage = null
+                                            } else {
+                                                capturedImage = lastCapturedPhoto
+                                                capturedVideoUri = null
+                                            }
+                                        } else {
+                                            showAppGallery = true
+                                        }
+                                    },
+                                    onGalleryPositioned = { center -> galleryOffset = center },
+                                    topBarContent = { mod ->
+                                        if (isV35Classic) {
+                                            v35TopBarBlock(mod)
+                                        } else {
+                                            topBarBlock(mod)
+                                        }
+                                    },
+                                    aboveTopBarBanner = {
+                                        SceneFramingStatus(controller = sceneFraming)
+                                        AiPoseTipBannerAboveShutter(
+                                            advice = aiPoseAdvice,
+                                            isAnalyzing = isAiPoseAnalyzing,
+                                            onOpenFullDirector = {
+                                                showAiPoseOverlay = true
+                                                if (aiPoseAdvice == null) triggerAiPoseAnalysis()
+                                            },
+                                            onClose = { aiPoseAdvice = null }
+                                        )
+                                    },
+                                    shutterContent = {
+                                        CenterShutterControls(
+                                            isVideoMode = isVideoMode,
+                                            isTimelapseMode = isTimelapseMode,
+                                            isSlowMoMode = isSlowMoMode,
+                                            isLockMode = isLockMode,
+                                            isRecording = isRecording,
+                                            isProcessingVideo = isProcessingVideo,
+                                            animatedOuterBorderColor = animatedOuterBorderColor,
+                                            animatedShutterColor = animatedShutterColor,
+                                            animatedPhotoShutterBg = animatedPhotoShutterBg,
+                                            shutterInnerSize = shutterInnerSize,
+                                            shutterCornerRadius = shutterCornerRadius,
+                                            onVideoClick = {
+                                                handleVideoRecordToggle(
+                                                    context = context,
+                                                    videoCapture = videoCapture,
+                                                    isRecording = isRecording,
+                                                    activeRecording = activeRecording,
+                                                    isLockMode = isLockMode,
+                                                    isTimelapseMode = isTimelapseMode,
+                                                    isSlowMoMode = isSlowMoMode,
+                                                    selectedSlowMoFps = selectedSlowMoFps,
+                                                    coroutineScope = coroutineScope,
+                                                    onRecordingStateChange = { rec, recObj ->
+                                                        isRecording = rec
+                                                        activeRecording = recObj
+                                                    },
+                                                    onProcessingChange = { isProcessingVideo = it },
+                                                    onVideoSaved = { uri, thumb ->
+                                                        lastCapturedVideoUri = uri
+                                                        if (thumb != null) lastCapturedPhoto = thumb
+                                                        islandSavedThumbnail = thumb
+                                                        islandSavedIsVideo = true
+                                                        isIslandSavedVisible = true
+                                                    }
+                                                )
+                                            },
+                                            onPhotoClick = {
+                                                if (selfTimerSeconds > 0) {
+                                                    if (timerCountdown == null) {
+                                                        timerTotalSeconds = selfTimerSeconds
+                                                        timerCountdown = selfTimerSeconds
+                                                    } else {
+                                                        timerCountdown = null
+                                                    }
+                                                } else {
+                                                    triggerShutter()
+                                                }
+                                            },
+                                            onAiPoseClick = { sceneFraming.toggle() },
+                                            isAiPoseAnalyzing = isAiPoseAnalyzing,
+                                            framingPhase = sceneFraming.phase,
+                                            isDocumentMode = isDocumentMode,
+                                            isQrMode = isQrMode,
+                                            is360Mode = is360Mode,
+                                            isCapturing360 = sphere.isCapturing,
+                                            isProMode = isProMode,
+                                            onExitProMode = exitProMode,
+                                            isChristmasTheme = isChristmasTheme
+                                        )
+                                    },
+                                    trans = ::trans
+                                )
+                            }
+                        }
+
                         adaptiveSpec.useSideCameraSplit -> {
                             // Landscape tablet / Book foldable: controls placed in right pane, clear of hinge & viewfinder
                             if (isProMode) {
@@ -4436,6 +5244,23 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                     contentAlignment = Alignment.TopCenter
                                 ) {
                                     topBarBlock(Modifier.widthIn(max = 520.dp))
+                                }
+                            } else if (isV35Classic) {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .width(adaptiveSpec.cameraSideDeckWidthDp)
+                                        .fillMaxHeight()
+                                        .background(V35ClassicTokens.PureBlack)
+                                        .statusBarsPadding()
+                                        .navigationBarsPadding()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    v35TopBarBlock(Modifier.fillMaxWidth())
+                                    v35BottomDeckBlock(Modifier.fillMaxWidth())
                                 }
                             } else {
                                 Column(
@@ -4487,14 +5312,31 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                     .align(Alignment.TopStart),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Spacer(modifier = Modifier.height(50.dp))
-                                topBarBlock(
-                                    Modifier
-                                        .widthIn(max = 580.dp)
-                                        .onGloballyPositioned {
-                                            uiFreeTopPx = it.positionInRoot().y + it.size.height
-                                        }
-                                )
+                                if (isV35Classic) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(V35ClassicTokens.PureBlack)
+                                            .statusBarsPadding()
+                                    ) {
+                                        v35TopBarBlock(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .onGloballyPositioned {
+                                                    uiFreeTopPx = it.positionInRoot().y + it.size.height
+                                                }
+                                        )
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(50.dp))
+                                    topBarBlock(
+                                        Modifier
+                                            .widthIn(max = 580.dp)
+                                            .onGloballyPositioned {
+                                                uiFreeTopPx = it.positionInRoot().y + it.size.height
+                                            }
+                                    )
+                                }
                             }
 
                             if (!isProMode) {
@@ -4504,28 +5346,38 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                         .fillMaxWidth()
                                         .height(lowerHeight)
                                         .align(Alignment.BottomCenter)
+                                        .then(if (isV35Classic) Modifier.background(V35ClassicTokens.PureBlack) else Modifier)
                                         .navigationBarsPadding(),
                                     contentAlignment = Alignment.BottomCenter
                                 ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .widthIn(max = 640.dp)
-                                            .fillMaxWidth()
-                                            .verticalScroll(rememberScrollState()),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        zoomRowBlock(false)
-                                        Box(
-                                            modifier = bottomCardMod
-                                                .padding(top = 10.dp, bottom = 12.dp, start = 12.dp, end = 12.dp)
+                                    if (isV35Classic) {
+                                        v35BottomDeckBlock(
+                                            Modifier
+                                                .widthIn(max = 640.dp)
+                                                .fillMaxWidth()
+                                                .verticalScroll(rememberScrollState())
+                                        )
+                                    } else {
+                                        Column(
+                                            modifier = Modifier
+                                                .widthIn(max = 640.dp)
+                                                .fillMaxWidth()
+                                                .verticalScroll(rememberScrollState()),
+                                            horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
-                                            Column(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            zoomRowBlock(false)
+                                            Box(
+                                                modifier = bottomCardMod
+                                                    .padding(top = 10.dp, bottom = 12.dp, start = 12.dp, end = 12.dp)
                                             ) {
-                                                lensAndStatusBlock()
-                                                Spacer(modifier = Modifier.height(8.dp))
-                                                shutterRowBlock(false)
+                                                Column(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    lensAndStatusBlock()
+                                                    Spacer(modifier = Modifier.height(8.dp))
+                                                    shutterRowBlock(false)
+                                                }
                                             }
                                         }
                                     }
@@ -4539,59 +5391,95 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 modifier = Modifier.fillMaxSize(),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Spacer(modifier = Modifier.height(50.dp))
-
-                                topBarBlock(
-                                    Modifier
-                                        .widthIn(max = 580.dp)
-                                        .onGloballyPositioned {
-                                            uiFreeTopPx = it.positionInRoot().y + it.size.height
-                                        }
-                                )
-
-                                Spacer(modifier = Modifier.weight(1f))
-
-                                if (!isProMode) {
-                                    Column(
+                                if (isV35Classic) {
+                                    Box(
                                         modifier = Modifier
-                                            .onGloballyPositioned { if (!isProMode) uiFreeBottomPx = it.positionInRoot().y }
-                                            .widthIn(max = 620.dp)
                                             .fillMaxWidth()
-                                            .padding(horizontal = if (adaptiveSpec.isLargeScreen) 16.dp else 0.dp)
-                                            .then(if (adaptiveSpec.isLargeScreen) Modifier.navigationBarsPadding().padding(bottom = 10.dp) else Modifier)
-                                            .background(
-                                                if (effectiveVisualStyle == "liquid_glass") Color.Transparent
-                                                else if (selectedAspectRatio == "Full") Color.Transparent
-                                                else (if (isChristmasTheme) XmasBg else Color.Black).copy(alpha = if (selectedAspectRatio == "9:16") 0.45f else 1f)
-                                            ),
-                                        horizontalAlignment = Alignment.CenterHorizontally
+                                            .background(V35ClassicTokens.PureBlack)
+                                            .statusBarsPadding()
                                     ) {
-                                        zoomRowBlock(false)
+                                        v35TopBarBlock(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .onGloballyPositioned {
+                                                    uiFreeTopPx = it.positionInRoot().y + it.size.height
+                                                }
+                                        )
+                                    }
 
-                                        Box(
-                                            modifier = bottomCardMod
-                                                .padding(top = 12.dp, bottom = 16.dp, start = 12.dp, end = 12.dp)
+                                    Spacer(modifier = Modifier.weight(1f))
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(V35ClassicTokens.PureBlack)
+                                            .onGloballyPositioned { uiFreeBottomPx = it.positionInRoot().y }
+                                            .navigationBarsPadding(),
+                                        contentAlignment = Alignment.BottomCenter
+                                    ) {
+                                        v35BottomDeckBlock(
+                                            Modifier
+                                                .widthIn(max = 620.dp)
+                                                .fillMaxWidth()
+                                        )
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(50.dp))
+
+                                    topBarBlock(
+                                        Modifier
+                                            .widthIn(max = 580.dp)
+                                            .onGloballyPositioned {
+                                                uiFreeTopPx = it.positionInRoot().y + it.size.height
+                                            }
+                                    )
+
+                                    Spacer(modifier = Modifier.weight(1f))
+
+                                    if (!isProMode) {
+                                        Column(
+                                            modifier = Modifier
+                                                .onGloballyPositioned { if (!isProMode) uiFreeBottomPx = it.positionInRoot().y }
+                                                .widthIn(max = 620.dp)
+                                                .fillMaxWidth()
+                                                .padding(horizontal = if (adaptiveSpec.isLargeScreen) 16.dp else 0.dp)
+                                                .then(if (adaptiveSpec.isLargeScreen) Modifier.navigationBarsPadding().padding(bottom = 10.dp) else Modifier)
+                                                .background(
+                                                    when {
+                                                        effectiveVisualStyle == "liquid_glass" -> Color.Transparent
+                                                        selectedAspectRatio == "Full" -> Color.Transparent
+                                                        else -> (if (isChristmasTheme) XmasBg else Color.Black).copy(alpha = if (selectedAspectRatio == "9:16") 0.45f else 1f)
+                                                    }
+                                                ),
+                                            horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
-                                            Column(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            zoomRowBlock(false)
+
+                                            Box(
+                                                modifier = bottomCardMod
+                                                    .padding(top = 12.dp, bottom = 16.dp, start = 12.dp, end = 12.dp)
                                             ) {
-                                                lensAndStatusBlock()
+                                                Column(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    lensAndStatusBlock()
 
-                                                Spacer(modifier = Modifier.height(10.dp))
+                                                    Spacer(modifier = Modifier.height(10.dp))
 
-                                                AiPoseTipBannerAboveShutter(
-                                                    advice = aiPoseAdvice,
-                                                    isAnalyzing = isAiPoseAnalyzing,
-                                                    onOpenFullDirector = {
-                                                        showAiPoseOverlay = true
-                                                        if (aiPoseAdvice == null) triggerAiPoseAnalysis()
-                                                    },
-                                                    onClose = { aiPoseAdvice = null },
-                                                    modifier = Modifier.padding(bottom = 6.dp)
-                                                )
+                                                    AiPoseTipBannerAboveShutter(
+                                                        advice = aiPoseAdvice,
+                                                        isAnalyzing = isAiPoseAnalyzing,
+                                                        onOpenFullDirector = {
+                                                            showAiPoseOverlay = true
+                                                            if (aiPoseAdvice == null) triggerAiPoseAnalysis()
+                                                        },
+                                                        onClose = { aiPoseAdvice = null },
+                                                        modifier = Modifier.padding(bottom = 6.dp)
+                                                    )
 
-                                                shutterRowBlock(false)
+                                                    shutterRowBlock(false)
+                                                }
                                             }
                                         }
                                     }
@@ -4608,6 +5496,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                     val proCapsuleHeightDp = proCapsuleBoundsPx?.let { with(proDensity) { it.height.toDp() } }?.coerceAtLeast(32.dp) ?: 36.dp
 
                     val proPanelMaxWidth = when {
+                        adaptiveSpec.useTabletFloatingPod -> 420.dp
                         adaptiveSpec.useSideCameraSplit && adaptiveSpec.foldState.posture == FoldPosture.BOOK ->
                             (adaptiveSpec.maxWidth - adaptiveSpec.hingeRightDp).coerceIn(300.dp, 460.dp)
                         adaptiveSpec.useSideCameraSplit ->
@@ -4616,7 +5505,12 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         adaptiveSpec.isLargeScreen -> 620.dp
                         else -> 640.dp
                     }
-                    val proPanelAlignment = if (adaptiveSpec.useSideCameraSplit) Alignment.BottomEnd else Alignment.BottomCenter
+                    val proPanelAlignment = when {
+                        adaptiveSpec.useTabletFloatingPod ->
+                            if (tabletDeckOnLeft) Alignment.BottomStart else Alignment.BottomEnd
+                        adaptiveSpec.useSideCameraSplit -> Alignment.BottomEnd
+                        else -> Alignment.BottomCenter
+                    }
 
                     ProModeCurtainHost(
                         isProMode = isProMode,
@@ -4629,19 +5523,26 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         onCurtainSettled = {
                             if (isProMode) {
                                 isProEntering = false
-                                proWaveTrigger++
                             }
                         }
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(ProDeckColor)
-                                .cameraLeatherSurface(showTopBezel = false, showStitching = false)
                                 .then(if (adaptiveSpec.isLargeScreen) Modifier.navigationBarsPadding() else Modifier),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             if (!isRecording && !showModeMenuPanel && !showColorFilterSelector) {
+                                ProZoomPillRow(
+                                    zoomRatio = zoomRatio,
+                                    minZoomRatio = minZoomRatio,
+                                    maxZoomRatio = maxZoomRatio,
+                                    isFrontCamera = isFrontCamera,
+                                    onZoomSelect = { scale ->
+                                        targetZoomRatio = if (isFrontCamera) scale.coerceIn(1f, 2f) else scale
+                                    },
+                                    modifier = Modifier.padding(bottom = 2.dp)
+                                )
                                 ProModeControlPanel(
                                     modifier = Modifier.onGloballyPositioned {
                                         val topY = it.positionInRoot().y
@@ -4655,10 +5556,13 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                     grabFrame = { previewViewInstance?.let { proGrabPreviewFrame(it, 112) } },
                                     isScopesPaused = isProEntering || isRecording,
                                     isFilterActive = showColorFilterSelector || (!currentFilter.equals("Normale", ignoreCase = true)),
+                                    onFilterButtonPositioned = { filterTrayAnchorInRoot = it },
                                     onFilterClick = {
                                         if (showColorFilterSelector) {
-                                            showColorFilterSelector = false
+                                            trayDismissTrigger++
                                         } else {
+                                            lastTrayOpenedByFilter = true
+                                            trayDismissTrigger = 0
                                             showColorFilterSelector = true
                                             showModeMenuPanel = false
                                         }
@@ -4701,31 +5605,16 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                 )
                             }
 
-                            val proBottomCardShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(proBottomCardShape)
-                                    .cameraLeatherSurface(showTopBezel = true, showStitching = true, showBottomStitching = true)
-                                    .padding(top = 12.dp, bottom = 16.dp, start = 12.dp, end = 12.dp)
+                                    .background(Color.Black)
+                                    .padding(top = 10.dp, bottom = 18.dp, start = 12.dp, end = 12.dp)
                             ) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    ProFocalZoomSlider(
-                                        zoomRatio = zoomRatio,
-                                        minZoomRatio = minZoomRatio,
-                                        maxZoomRatio = maxZoomRatio,
-                                        accentColor = accentColor,
-                                        onZoomChange = { scale -> targetZoomRatio = if (isFrontCamera) scale.coerceIn(1f, 2f) else scale },
-                                        onDraggingChange = { isDragging -> isZoomDragging = isDragging },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 4.dp, start = 4.dp, end = 4.dp)
-                                    )
-
-                                    Spacer(modifier = Modifier.height(10.dp))
 
                                     Row(
                                         modifier = Modifier
@@ -4791,8 +5680,8 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                         .fillMaxSize()
                                                         .bounceClick { showAppGallery = true }
                                                         .clip(CircleShape)
-                                                        .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                                                        .border(1.dp, ProMetalRim, CircleShape)
+                                                        .background(Color(0xFF1F1F1D))
+                                                        .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
                                                         .onGloballyPositioned { coordinates ->
                                                             val positionInRoot = coordinates.positionInRoot()
                                                             val size = coordinates.size
@@ -4866,13 +5755,13 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                                             isSettingsMode = !isSettingsMode
                                                         }
                                                         .clip(CircleShape)
-                                                        .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                                                        .border(1.dp, if (isSettingsActive) accentColor else ProMetalRim, CircleShape)
+                                                        .background(Color(0xFF1F1F1D))
+                                                        .border(1.dp, if (isSettingsActive) ProActiveYellow else Color.White.copy(alpha = 0.16f), CircleShape)
                                                 ) {
                                                     Icon(
                                                         imageVector = Icons.Default.Settings,
                                                         contentDescription = "Impostazioni",
-                                                        tint = if (isSettingsActive) accentColor else Color.White
+                                                        tint = if (isSettingsActive) ProActiveYellow else Color.White
                                                     )
                                                 }
                                                 UpdateExclamationBadge(
@@ -4891,109 +5780,89 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
 
                     // Unified Mode and Filter Panel Overlay
                     if (showModeMenuPanel || showColorFilterSelector) {
-                        // 1. Scrim overlay behind panel to dismiss on outside tap
+                        val activeTrayAnchor = if (lastTrayOpenedByFilter) {
+                            filterTrayAnchorInRoot
+                        } else {
+                            modeTrayAnchorInRoot
+                        }
+
+                        // 1. Scrim overlay behind panel to dismiss on outside tap (triggers tile return animation)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .pointerInput(Unit) {
                                     detectTapGestures {
-                                        showModeMenuPanel = false
-                                        showColorFilterSelector = false
+                                        trayDismissTrigger++
                                     }
                                 }
                         )
 
                         // 2. Unified Mode & Filter Panel on top of scrim
-                        ModeAndFilterPanel(
-                            initialTab = if (showColorFilterSelector) 1 else 0,
-                            onTabChanged = { tab ->
-                                if (tab == 0) {
-                                    showModeMenuPanel = true
-                                    showColorFilterSelector = false
-                                } else {
+                        CompositionLocalProvider(
+                            LocalTrayAnchorInRoot provides activeTrayAnchor,
+                            LocalTrayDismissTrigger provides trayDismissTrigger
+                        ) {
+                            ModeFilterTray(
+                                initialTab = if (showColorFilterSelector) 1 else 0,
+                                onTabChanged = { tab ->
+                                    if (tab == 0) {
+                                        showModeMenuPanel = true
+                                        showColorFilterSelector = false
+                                    } else {
+                                        showModeMenuPanel = false
+                                        showColorFilterSelector = true
+                                    }
+                                },
+                                onClose = {
+                                    trayDismissTrigger = 0
                                     showModeMenuPanel = false
-                                    showColorFilterSelector = true
-                                }
-                            },
-                            onClose = {
-                                showModeMenuPanel = false
-                                showColorFilterSelector = false
-                            },
-                            isNightMode = isNightMode,
-                            isProMode = isProMode,
-                            isVideoMode = isVideoMode,
-                            isTimelapseMode = isTimelapseMode,
-                            isSlowMoMode = isSlowMoMode,
-                            isLockMode = isLockMode,
-                            isDocumentMode = isDocumentMode,
-                            isQrMode = isQrMode,
-                            is360Mode = is360Mode,
-                            onSelectMode = { modeKey ->
-                                isNightMode = false
-                                isProMode = false
-                                isProEntering = false
-                                isVideoMode = false
-                                isTimelapseMode = false
-                                isSlowMoMode = false
-                                isLockMode = false
-                                isDocumentMode = false
-                                isQrMode = false
-                                is360Mode = false
-                                proState = ProModeState()
-                                showManualFocusSlider = false
-                                sphere.cancel()
-                                qrActiveResult = null
-                                when (modeKey) {
-                                    "night" -> { isNightMode = true; isFrontCamera = false }
-                                    "pro" -> {
-                                        isProMode = true
-                                        isProEntering = true
-                                        isFrontCamera = false
-                                        showExposureSlider = false
-                                        if (targetZoomRatio > 2f) targetZoomRatio = 2f
+                                    showColorFilterSelector = false
+                                },
+                                isNightMode = isNightMode,
+                                isProMode = isProMode,
+                                isVideoMode = isVideoMode,
+                                isTimelapseMode = isTimelapseMode,
+                                isSlowMoMode = isSlowMoMode,
+                                isLockMode = isLockMode,
+                                isDocumentMode = isDocumentMode,
+                                isQrMode = isQrMode,
+                                is360Mode = is360Mode,
+                                onSelectMode = applyCameraModeSelection,
+                                currentFilter = currentFilter,
+                                onSelectFilter = { filterId ->
+                                    currentFilter = filterId
+                                    CameraPreferences.setFilter(context, filterId)
+                                },
+                                accentColor = accentColor,
+                                visualStyleEffect = effectiveVisualStyle,
+                                isChristmasTheme = isChristmasTheme,
+                                hazeState = hazeState,
+                                trans = ::trans,
+                                modifier = when {
+                                    adaptiveSpec.useTabletFloatingPod -> {
+                                        val placeBeside = adaptiveSpec.maxWidth >= 680.dp
+                                        Modifier
+                                            .align(if (tabletDeckOnLeft) Alignment.BottomStart else Alignment.BottomEnd)
+                                            .navigationBarsPadding()
+                                            .displayCutoutPadding()
+                                            .padding(
+                                                start = if (tabletDeckOnLeft) (if (placeBeside) 334.dp else 16.dp) else 0.dp,
+                                                end = if (!tabletDeckOnLeft) (if (placeBeside) 334.dp else 16.dp) else 0.dp,
+                                                bottom = if (placeBeside) 16.dp else 364.dp
+                                            )
                                     }
-                                    "video" -> isVideoMode = true
-                                    "lock" -> {
-                                        isLockMode = true
-                                        isVideoMode = true
-                                        isFrontCamera = false
-                                        selectedResolution = "1080p"
-                                        selectedFps = 60
-                                        showVideoSettingsPanel = false
-                                    }
-                                    "timelapse" -> { isTimelapseMode = true; isFrontCamera = false }
-                                    "slowmo" -> { isSlowMoMode = true; isFrontCamera = false }
-                                    "document" -> { isDocumentMode = true; isFrontCamera = false }
-                                    "qr" -> { isQrMode = true; isFrontCamera = false }
-                                    "view360" -> { is360Mode = true; isFrontCamera = false }
+                                    adaptiveSpec.useSideCameraSplit -> Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(end = adaptiveSpec.cameraSideDeckWidthDp + 16.dp)
+                                    adaptiveSpec.useTabletopCameraSplit -> Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 104.dp)
+                                    else -> Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 200.dp)
                                 }
-                                showModeMenuPanel = false
-                                showColorFilterSelector = false
-                            },
-                            currentFilter = currentFilter,
-                            onSelectFilter = { filterId ->
-                                currentFilter = filterId
-                                CameraPreferences.setFilter(context, filterId)
-                                showModeMenuPanel = false
-                                showColorFilterSelector = false
-                            },
-                            accentColor = accentColor,
-                            visualStyleEffect = effectiveVisualStyle,
-                            isChristmasTheme = isChristmasTheme,
-                            hazeState = hazeState,
-                            trans = ::trans,
-                            modifier = when {
-                                adaptiveSpec.useSideCameraSplit -> Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .padding(end = adaptiveSpec.cameraSideDeckWidthDp + 16.dp)
-                                adaptiveSpec.useTabletopCameraSplit -> Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(top = 104.dp)
-                                else -> Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 200.dp)
-                            }
-                        )
+                            )
+                        }
                     }
 
                     ZoomMapInset(
@@ -5040,6 +5909,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             // 3. FULL-SCREEN SETTINGS PANEL OVERLAY
             if (isSettingsMode) {
                 SettingsPanel(
+                    onOpenProfile = { showProfileScreen = true },
                     accentColorVal = accentColorVal,
                     onAccentColorValChange = { 
                         accentColorVal = it 
@@ -5069,6 +5939,11 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                         isStabilizationEnabled = it 
                         CameraPreferences.setStabilizationEnabled(context, it)
                         Toast.makeText(context, stabilizationStatusText(stabCaps, it), Toast.LENGTH_LONG).show()
+                    },
+                    isPhotoHorizonLevelEnabled = isPhotoHorizonLevelEnabled,
+                    onPhotoHorizonLevelEnabledChange = {
+                        isPhotoHorizonLevelEnabled = it
+                        CameraPreferences.setPhotoHorizonLevelEnabled(context, it)
                     },
                     isSeamlessZoomEnabled = isSeamlessZoomEnabled,
                     onSeamlessZoomEnabledChange = { 
@@ -5160,7 +6035,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                                     rotationZ = -22f * t
                                     this.alpha = 1.0f - 0.3f * t
                                 }
-                                .shadow(12.dp, RoundedCornerShape(24.dp))
+                                .perfShadow(12.dp, RoundedCornerShape(24.dp))
                                 .border(4.dp, Color.White, RoundedCornerShape(24.dp))
                                 .clip(RoundedCornerShape(24.dp))
                                 .background(Color.DarkGray)
@@ -5221,6 +6096,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         snowOverlayOriginInRoot,
         uiFreeTopPx,
         uiFreeBottomPx,
+        adaptiveSpec.useTabletFloatingPod,
         adaptiveSpec.useSideCameraSplit,
         adaptiveSpec.useTabletopCameraSplit
     ) {
@@ -5229,7 +6105,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             val localRight = r.right - snowOverlayOriginInRoot.x
             val localTopRaw = r.top - snowOverlayOriginInRoot.y
             val localBottomRaw = r.bottom - snowOverlayOriginInRoot.y
-            if (adaptiveSpec.useSideCameraSplit || adaptiveSpec.useTabletopCameraSplit) {
+            if (adaptiveSpec.useTabletFloatingPod || adaptiveSpec.useSideCameraSplit || adaptiveSpec.useTabletopCameraSplit) {
                 if (localRight > localLeft && localBottomRaw > localTopRaw) {
                     androidx.compose.ui.geometry.Rect(localLeft, localTopRaw, localRight, localBottomRaw)
                 } else null
@@ -5264,16 +6140,11 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
         )
     }
 
-    // Transparent rising "proXP" wave right after PRO curtain settles
-    if (!isSettingsMode && capturedVideoUri == null && capturedImage == null && !showAppGallery) {
-        ProModeWaveOverlay(
-            triggerKey = proWaveTrigger,
-            modifier = Modifier.zIndex(95f)
-        )
-    }
-
     // Material Capsule / Dynamic Island (Centrata sul mirino su tablet / foldable / split)
-    if (!isSettingsMode && capturedVideoUri == null && capturedImage == null && !showAppGallery) {
+    val showIslandInCurrentStyle = !isV35Classic || isRecording || timerCountdown != null ||
+        isExposingNight || isGeminiProcessing || isGeminiEnhancing || isProcessingVideo ||
+        isFramingBusy || isAiPoseAnalyzing || isIslandSavedVisible || islandAlert != null
+    if (!isSettingsMode && capturedVideoUri == null && capturedImage == null && !showAppGallery && showIslandInCurrentStyle) {
         Box(
             modifier = Modifier
                 .width(viewfinderPaneWidthDp)
@@ -5350,7 +6221,7 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 }
             },
             selectedLanguage = selectedLanguage,
-            isLevelVisible = isLevelBannerActive,
+            isLevelVisible = !isProMode && isLevelBannerActive,
             horizonAngle = smoothedHorizonAngle,
             isExposureVisible = isExposureBannerActive,
             exposureValue = exposureIndex,
@@ -5372,9 +6243,15 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
     MotionToastHost(
         state = toastState,
         accent = accentColor,
-        modifier = Modifier
-            .align(Alignment.BottomCenter)
-            .padding(bottom = 140.dp)
+        modifier = if (adaptiveSpec.useTabletFloatingPod) {
+            Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 88.dp)
+        } else {
+            Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 140.dp)
+        }
     )
 
     // Full Screen App Gallery (Pictures/CAMERA_XP & Movies/CAMERA_XP)
@@ -5393,6 +6270,19 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
                 capturedImage = null
             },
             isChristmasTheme = isChristmasTheme
+        )
+    }
+
+    // Profilo utente (Sign In / Sign Up), aperto dal pulsante account nelle Impostazioni
+    SlideBackHost(
+        target = if (showProfileScreen) Unit else null,
+        onBack = { showProfileScreen = false },
+        modifier = Modifier.zIndex(110f)   // sopra neve (85) e Dynamic Island (100)
+    ) {
+        ProfileScreen(
+            accentColor = accentColor,
+            trans = ::trans,
+            onClose = { showProfileScreen = false }
         )
     }
 
@@ -5431,6 +6321,203 @@ private fun CameraPreviewContent(modifier: Modifier = Modifier) {
             onClose = { sphere.showViewer = false }
         )
         }
+
+    val isVideoLikePanel = isVideoMode || isTimelapseMode || isSlowMoMode || isLockMode
+    val panelFlashActive = if (isVideoLikePanel) isTorchOn else flashMode != ImageCapture.FLASH_MODE_OFF
+    val panelFlashIcon = if (isVideoLikePanel) {
+        if (isTorchOn) Icons.Default.FlashOn else Icons.Default.FlashOff
+    } else {
+        when (flashMode) {
+            ImageCapture.FLASH_MODE_AUTO -> Icons.Default.FlashAuto
+            ImageCapture.FLASH_MODE_ON -> Icons.Default.FlashOn
+            else -> Icons.Default.FlashOff
+        }
+    }
+    val panelAspectOrder = listOf("3:4", "1:1", "9:16", "Full")
+    val panelTimerIcon = when (selfTimerSeconds) {
+        3 -> Icons.Default.Timer3
+        5 -> Icons.Default.Timer
+        10 -> Icons.Default.Timer10
+        else -> Icons.Default.TimerOff
+    }
+    val quickControls = buildList {
+        // 1. Flash (Live e HDR omessi: Live non esiste, HDR non ha toggle manuale)
+        add(
+            QuickControl(
+                label = if (isVideoLikePanel) "Torch" else "Flash",
+                icon = panelFlashIcon,
+                active = panelFlashActive,
+                onClick = {
+                    flashChangeCounter++
+                    if (isVideoLikePanel) {
+                        isTorchOn = !isTorchOn
+                        camera?.cameraControl?.enableTorch(isTorchOn)
+                    } else {
+                        flashMode = when (flashMode) {
+                            ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
+                            ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
+                            else -> ImageCapture.FLASH_MODE_OFF
+                        }
+                        CameraPreferences.setFlashMode(context, flashMode)
+                    }
+                }
+            )
+        )
+        // 2. Aspect
+        add(
+            QuickControl(
+                label = "Aspect",
+                icon = Icons.Default.AspectRatio,
+                active = true,
+                onClick = {
+                    val idx = panelAspectOrder.indexOf(selectedAspectRatio)
+                    val next = panelAspectOrder[(idx + 1) % panelAspectOrder.size]
+                    selectedAspectRatio = next
+                    CameraPreferences.setAspectRatio(context, next)
+                }
+            )
+        )
+        // 3. Exposure
+        add(
+            QuickControl(
+                label = "Exposure",
+                icon = Icons.Default.Exposure,
+                active = showExposureSlider,
+                onClick = {
+                    showExposureSlider = !showExposureSlider
+                    showQuickPanel = false
+                }
+            )
+        )
+        // 4. Guides
+        add(
+            QuickControl(
+                label = "Guides",
+                icon = Icons.Default.Grid3x3,
+                active = showGrid,
+                onClick = {
+                    showGridPicker = !showGridPicker
+                    showQuickPanel = false
+                }
+            )
+        )
+        // 5. Timer
+        add(
+            QuickControl(
+                label = if (selfTimerSeconds > 0) "Timer ${selfTimerSeconds}s" else "Timer",
+                icon = panelTimerIcon,
+                active = selfTimerSeconds > 0,
+                onClick = {
+                    selfTimerSeconds = when (selfTimerSeconds) {
+                        0 -> 3
+                        3 -> 5
+                        5 -> 10
+                        else -> 0
+                    }
+                }
+            )
+        )
+        // 6. Watermark
+        add(
+            QuickControl(
+                label = "Watermark",
+                icon = Icons.Default.BrandingWatermark,
+                active = isWatermarkEnabled,
+                onClick = {
+                    isWatermarkEnabled = !isWatermarkEnabled
+                    CameraPreferences.setWatermarkEnabled(context, isWatermarkEnabled)
+                }
+            )
+        )
+        // Funzioni della vecchia barra / menu senza altro accesso
+        add(
+            QuickControl(
+                label = "Filters",
+                icon = Icons.Default.Palette,
+                active = showColorFilterSelector || !currentFilter.equals("Normale", ignoreCase = true),
+                onClick = {
+                    showQuickPanel = false
+                    if (showColorFilterSelector) {
+                        trayDismissTrigger++
+                    } else {
+                        trayDismissTrigger = 0
+                        showColorFilterSelector = true
+                        showModeMenuPanel = false
+                    }
+                }
+            )
+        )
+        if (!isLockMode) {
+            add(
+                QuickControl(
+                    label = "OIS",
+                    icon = Icons.Default.FilterCenterFocus,
+                    active = isStabilizationEnabled,
+                    onClick = {
+                        isStabilizationEnabled = !isStabilizationEnabled
+                        CameraPreferences.setStabilizationEnabled(context, isStabilizationEnabled)
+                        Toast.makeText(context, stabilizationStatusText(stabCaps, isStabilizationEnabled), Toast.LENGTH_LONG).show()
+                    }
+                )
+            )
+        }
+        if (canShowFrontCameraButton && !isCapturing && !isProcessingVideo && !isRecording) {
+            add(
+                QuickControl(
+                    label = "Camera",
+                    icon = Icons.Default.FlipCameraAndroid,
+                    active = isFrontCamera,
+                    onClick = {
+                        modeHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        isFrontCamera = !isFrontCamera
+                        targetZoomRatio = 1.0f
+                        isTorchOn = false
+                        showVideoSettingsPanel = false
+                    }
+                )
+            )
+        }
+        add(
+            QuickControl(
+                label = "AI Frame",
+                icon = Icons.Default.AutoAwesome,
+                active = isFramingBusy,
+                onClick = {
+                    showQuickPanel = false
+                    sceneFraming.toggle()
+                }
+            )
+        )
+        add(
+            QuickControl(
+                label = "Style",
+                icon = Icons.Default.Layers,
+                active = effectiveVisualStyle != "disabled",
+                onClick = {
+                    if (isChristmasTheme) {
+                        isChristmasTheme = false
+                        CameraPreferences.setChristmasThemeEnabled(context, false)
+                        visualStyleEffect = "liquid_glass"
+                    } else {
+                        visualStyleEffect = when (visualStyleEffect) {
+                            "liquid_glass" -> "opaque"
+                            "opaque" -> "classic"
+                            "classic" -> "disabled"
+                            else -> "liquid_glass"
+                        }
+                    }
+                    CameraPreferences.setVisualStyle(context, visualStyleEffect)
+                }
+            )
+        )
+    }
+    QuickControlsPanel(
+        visible = showQuickPanel && !isSettingsMode && capturedImage == null && capturedVideoUri == null && !showAppGallery,
+        controls = quickControls,
+        accent = accentColor,
+        onDismiss = { showQuickPanel = false },
+        hazeState = hazeState
+    )
 }
 }
 }
@@ -5562,9 +6649,15 @@ fun TopControlsBar(
     isProMode: Boolean = false,
     isChristmasTheme: Boolean = false,
     hazeState: HazeState? = null,
-    trans: ((String, String, String, String, String, String) -> String)? = null
+    trans: ((String, String, String, String, String, String) -> String)? = null,
+    horizontalPadding: Dp = 12.dp
 ) {
-    val topBarShape = if (isProMode) RoundedCornerShape(14.dp) else RoundedCornerShape(percent = 50)
+    val isClassicBar = visualStyleEffect == "classic" && !isProMode && !isChristmasTheme
+    val topBarShape = when {
+        isProMode -> RoundedCornerShape(14.dp)
+        isClassicBar -> androidx.compose.ui.graphics.RectangleShape
+        else -> RoundedCornerShape(percent = 50)
+    }
     val topBarModifier = when {
         isProMode -> Modifier
             .fillMaxWidth()
@@ -5586,6 +6679,7 @@ fun TopControlsBar(
             .clip(topBarShape)
             .background(Color.Black.copy(alpha = 0.45f), topBarShape)
             .border(1.dp, Color.White.copy(alpha = 0.2f), topBarShape)
+        isClassicBar -> Modifier.nostalgiaTopBar(enabled = true, accentColor = accentColor)
         else -> Modifier // "liquid_glass" iOS 26: Barra in alto (capsula)
             .fillMaxWidth()
             .liquidGlassTopBar(
@@ -5602,11 +6696,11 @@ fun TopControlsBar(
         seed = 108,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .then(if (isClassicBar) Modifier else Modifier.padding(horizontal = horizontalPadding, vertical = 6.dp))
     ) {
         Box(
             modifier = topBarModifier
-                .padding(horizontal = 4.dp, vertical = 4.dp)
+                .then(if (isClassicBar) Modifier else Modifier.padding(horizontal = 4.dp, vertical = 4.dp))
         ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -5880,7 +6974,8 @@ fun ModeAndFilterPanel(
     val t = trans ?: { en, _, _, _, _, _ -> en }
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
 
-    val panelShape = RoundedCornerShape(24.dp)
+    val isClassicPanel = visualStyleEffect == "classic" && !isChristmasTheme
+    val panelShape = if (isClassicPanel) NostalgiaStyle.PanelShape else RoundedCornerShape(24.dp)
     val panelBorder = BorderStroke(1.5.dp, accentColor.copy(alpha = 0.55f))
     val isLightAccent = (0.299f * accentColor.red + 0.587f * accentColor.green + 0.114f * accentColor.blue) > 0.5f
     val onAccentColor = if (isLightAccent) Color.Black else Color.White
@@ -5904,6 +6999,12 @@ fun ModeAndFilterPanel(
             .clip(panelShape)
             .background(Color.Black.copy(alpha = 0.88f), panelShape)
             .border(1.dp, Color.White.copy(alpha = 0.2f), panelShape)
+        isClassicPanel -> modifier
+            .widthIn(max = 330.dp)
+            .fillMaxWidth()
+            .clip(NostalgiaStyle.PanelShape)
+            .background(NostalgiaStyle.CardDark, NostalgiaStyle.PanelShape)
+            .border(1.dp, accentColor.copy(alpha = 0.45f), NostalgiaStyle.PanelShape)
         else -> modifier
             .widthIn(max = 330.dp)
             .fillMaxWidth()
@@ -5915,7 +7016,7 @@ fun ModeAndFilterPanel(
     Surface(
         shape = panelShape,
         color = Color.Transparent,
-        shadowElevation = 12.dp,
+        shadowElevation = if (isClassicPanel) 0.dp else 12.dp,
         modifier = panelModifier.pointerInput(Unit) {
             detectTapGestures { /* consume tap inside panel */ }
         }
@@ -7345,7 +8446,8 @@ private fun adjustVideoSpeed(sourceFile: java.io.File, destFile: java.io.File, s
         Log.e("CameraScreen", "Failed to adjust video speed", e)
     } finally {
         try { extractor?.release() } catch (ex: Exception) {}
-        try { muxer?.stop(); muxer?.release() } catch (ex: Exception) {}
+        try { muxer?.stop() } catch (ex: Exception) {}
+        try { muxer?.release() } catch (ex: Exception) {}
     }
 }
 
@@ -7398,6 +8500,29 @@ private fun getBestSupportedFpsRange(context: android.content.Context, cameraId:
         Log.e("CameraScreen", "Failed to query supported FPS ranges for camera $cameraId", e)
     }
     return android.util.Range(30, 30)
+}
+
+private fun resetAeAwbBeforeCapture(camera: androidx.camera.core.Camera?) {
+    val camControl = camera?.cameraControl ?: return
+    try {
+        val c2 = androidx.camera.camera2.interop.Camera2CameraControl.from(camControl)
+        c2.clearCaptureRequestOptions()
+        c2.addCaptureRequestOptions(
+            androidx.camera.camera2.interop.CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE,
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_ON)
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE,
+                    android.hardware.camera2.CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                .build()
+        )
+        Log.d("LensDebug", "AE/AWB reset before takePicture")
+    } catch (e: Exception) {
+        Log.w("LensDebug", "AE/AWB reset failed", e)
+    }
 }
 
 private suspend fun lockExposureBeforeCapture(camera: androidx.camera.core.Camera?) {
@@ -7454,13 +8579,17 @@ private fun imageProxyToBitmap(image: ImageProxy, targetZoomRatio: Float = 1.0f)
         val rotatedBitmap = if (rotationDegrees != 0) {
             val matrix = Matrix()
             matrix.postRotate(rotationDegrees.toFloat())
-            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated !== bitmap) bitmap.recycle()
+            rotated
         } else {
             bitmap
         }
 
         if (targetZoomRatio > 1.001f) {
-            cropBitmapForDigitalZoom(rotatedBitmap, targetZoomRatio)
+            val cropped = cropBitmapForDigitalZoom(rotatedBitmap, targetZoomRatio)
+            if (cropped !== rotatedBitmap) rotatedBitmap.recycle()
+            cropped
         } else {
             rotatedBitmap
         }
@@ -7534,7 +8663,7 @@ suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap, filePrefix: St
         if (imageUri != null) {
             try {
                 resolver.openOutputStream(imageUri)?.use { outputStream ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 98, outputStream)
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream)
                 }
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                     contentValues.clear()
@@ -7543,6 +8672,7 @@ suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap, filePrefix: St
                 }
                 val path = getRealPathFromURI(context, imageUri)
                 if (path != null) {
+                    PhotoQuality.logPhoto(java.io.File(path))
                     MediaScannerConnection.scanFile(context, arrayOf(path), arrayOf("image/jpeg"), null)
                 }
                 return@withContext imageUri
@@ -7556,13 +8686,97 @@ suspend fun saveBitmapToGallery(context: Context, bitmap: Bitmap, filePrefix: St
         val cameraXpDir = java.io.File(picturesDir, "CAMERA_XP").apply { if (!exists()) mkdirs() }
         val fallbackFile = java.io.File(cameraXpDir, filename)
         fallbackFile.outputStream().use { outStream ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 98, outStream)
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 100, outStream)
         }
+        PhotoQuality.logPhoto(fallbackFile)
         MediaScannerConnection.scanFile(context, arrayOf(fallbackFile.absolutePath), arrayOf("image/jpeg"), null)
         Uri.fromFile(fallbackFile)
     } catch (e: Throwable) {
         Log.e("CameraScreen", "Fatal error saving image to gallery", e)
         null
+    }
+}
+
+private suspend fun saveJpegFileToGallery(context: Context, sourceFile: java.io.File, filePrefix: String = "CAMERA_XP_"): Uri? = withContext(Dispatchers.IO) {
+    try {
+        val resolver = context.contentResolver
+        val filename = "${filePrefix}${System.currentTimeMillis()}.jpg"
+        val contentValues = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
+            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/CAMERA_XP")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val imageUri = runCatching { resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues) }.getOrNull()
+        if (imageUri != null) {
+            resolver.openOutputStream(imageUri)?.use { out ->
+                sourceFile.inputStream().use { input -> input.copyTo(out) }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                contentValues.clear()
+                contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(imageUri, contentValues, null, null)
+            }
+            getRealPathFromURI(context, imageUri)?.let { path ->
+                MediaScannerConnection.scanFile(context, arrayOf(path), arrayOf("image/jpeg"), null)
+            }
+            return@withContext imageUri
+        }
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val cameraXpDir = java.io.File(picturesDir, "CAMERA_XP").apply { if (!exists()) mkdirs() }
+        val fallbackFile = java.io.File(cameraXpDir, filename)
+        sourceFile.copyTo(fallbackFile, overwrite = true)
+        MediaScannerConnection.scanFile(context, arrayOf(fallbackFile.absolutePath), arrayOf("image/jpeg"), null)
+        Uri.fromFile(fallbackFile)
+    } catch (e: Throwable) {
+        Log.e("CameraScreen", "Fatal error saving raw JPEG to gallery", e)
+        null
+    }
+}
+
+private fun decodeOrientedThumbnail(file: java.io.File, maxEdge: Int): Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxEdge * 2) sample *= 2
+    val bmp = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+        ?: return null
+    val orientation = android.media.ExifInterface(file.absolutePath)
+        .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)
+    val deg = when (orientation) {
+        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+        else -> 0f
+    }
+    if (deg == 0f) bmp else {
+        val m = android.graphics.Matrix().apply { postRotate(deg) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated !== bmp) bmp.recycle()
+        rotated
+    }
+}.getOrNull()
+
+@androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+private fun restoreContinuousAf(cameraControl: androidx.camera.core.CameraControl, isVideoLike: Boolean) {
+    runCatching {
+        cameraControl.cancelFocusAndMetering()
+        val afMode = if (isVideoLike) {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        } else {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        }
+        Camera2CameraControl.from(cameraControl).addCaptureRequestOptions(
+            CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+                .build()
+        )
+    }.onFailure {
+        Log.w("PhotoQuality", "Ripristino AF continuo fallito", it)
     }
 }
 
@@ -7955,12 +9169,12 @@ fun ModernZoomSliderBar(
         // 3. Sliding Pill Thumb (Matching Screenshot 1)
         Box(
             modifier = Modifier
-                .offset(x = with(density) { thumbOffsetPx.toDp() })
                 .graphicsLayer {
+                    translationX = thumbOffsetPx
                     scaleX = thumbScale
                     scaleY = thumbScale
                 }
-                .shadow(elevation = 5.dp, shape = RoundedCornerShape(999.dp), clip = false)
+                .perfShadow(elevation = 5.dp, shape = RoundedCornerShape(999.dp), clip = false)
                 .width(thumbWidthDp)
                 .height(thumbHeightDp)
                 .clip(RoundedCornerShape(999.dp))
@@ -7982,8 +9196,10 @@ fun BottomCardLensAndPresetRow(
     modifier: Modifier = Modifier,
     showPresets: Boolean = true,
     isProMode: Boolean = false,
-    isChristmasTheme: Boolean = false
+    isChristmasTheme: Boolean = false,
+    visualStyleEffect: String = "liquid_glass"
 ) {
+    val isClassic = visualStyleEffect == "classic" && !isProMode && !isChristmasTheme
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -7991,7 +9207,7 @@ fun BottomCardLensAndPresetRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (showPresets) Arrangement.SpaceBetween else Arrangement.Center
     ) {
-        // Lens segment pill (in PRO mode: machined gunmetal lens-mount plate; otherwise translucent glass)
+        // Lens segment pill (PRO: gunmetal mount; classic: solid v8 RoundedCornerShape(14.dp); otherwise translucent glass)
         ShapedButtonSnowWrapper(
             enabled = isChristmasTheme,
             contour = ButtonSnowContour.ROUNDED_RECT,
@@ -8001,39 +9217,49 @@ fun BottomCardLensAndPresetRow(
         ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(if (isProMode) 10.dp else 12.dp))
-                    .background(
-                        if (isProMode) Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom))
-                        else Brush.verticalGradient(
-                            listOf(Color.White.copy(alpha = 0.12f), Color.White.copy(alpha = 0.04f))
-                        ),
-                        RoundedCornerShape(if (isProMode) 10.dp else 12.dp)
-                    )
                     .then(
-                        if (!isProMode && isChristmasTheme) {
-                            Modifier.christmasCandyCaneBorder(
-                                width = 1.5.dp,
-                                shape = RoundedCornerShape(12.dp),
-                                stripePeriod = 10.dp
-                            )
-                        } else {
-                            Modifier.border(
-                                1.dp,
-                                if (isProMode) Brush.verticalGradient(listOf(ProMetalRim, ProLine))
-                                else Brush.verticalGradient(
-                                    listOf(Color.White.copy(alpha = 0.40f), Color.White.copy(alpha = 0.10f))
-                                ),
-                                RoundedCornerShape(if (isProMode) 10.dp else 12.dp)
-                            )
+                        when {
+                            isClassic -> Modifier.nostalgiaLensContainer(enabled = true)
+                            else -> Modifier
+                                .clip(RoundedCornerShape(if (isProMode) 10.dp else 12.dp))
+                                .background(
+                                    if (isProMode) Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom))
+                                    else Brush.verticalGradient(
+                                        listOf(Color.White.copy(alpha = 0.12f), Color.White.copy(alpha = 0.04f))
+                                    ),
+                                    RoundedCornerShape(if (isProMode) 10.dp else 12.dp)
+                                )
+                                .then(
+                                    if (!isProMode && isChristmasTheme) {
+                                        Modifier.christmasCandyCaneBorder(
+                                            width = 1.5.dp,
+                                            shape = RoundedCornerShape(12.dp),
+                                            stripePeriod = 10.dp
+                                        )
+                                    } else {
+                                        Modifier.border(
+                                            1.dp,
+                                            if (isProMode) Brush.verticalGradient(listOf(ProMetalRim, ProLine))
+                                            else Brush.verticalGradient(
+                                                listOf(Color.White.copy(alpha = 0.40f), Color.White.copy(alpha = 0.10f))
+                                            ),
+                                            RoundedCornerShape(if (isProMode) 10.dp else 12.dp)
+                                        )
+                                    }
+                                )
                         }
                     )
-                    .padding(2.dp)
+                    .padding(if (isClassic) 3.dp else 2.dp)
             ) {
                 SlidingSelector(
                     count = lensPills.size,
                     selectedIndex = currentSelectedIdx,
                     onSelect = { idx -> onSelectLens(idx, lensPills[idx].second) },
-                    pillColor = if (isProMode) ProBrass else accentColor.copy(alpha = 0.90f),
+                    pillColor = when {
+                        isProMode -> ProBrass
+                        isClassic -> accentColor
+                        else -> accentColor.copy(alpha = 0.90f)
+                    },
                     itemWidth = if (lensPills.any { it.first.length > 3 }) 54.dp else 44.dp,
                     itemHeight = 34.dp,
                     cornerRadius = if (isProMode) 8.dp else 10.dp
@@ -8042,7 +9268,7 @@ fun BottomCardLensAndPresetRow(
                         text = lensPills[idx].first,
                         maxLines = 1,
                         softWrap = false,
-                        color = if (isSelected) Color.Black else Color.White,
+                        color = if (isSelected) NostalgiaStyle.PureBlack else Color.White,
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.Bold,
                             fontFamily = if (isProMode) androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,
@@ -8053,7 +9279,7 @@ fun BottomCardLensAndPresetRow(
             }
         }
 
-        // Quick zoom presets 15x and 50x in liquid glass buttons
+        // Quick zoom presets 15x and 50x (classic: 38.dp circular v8 pills; otherwise rounded glass chips)
         if (showPresets) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -8068,37 +9294,48 @@ fun BottomCardLensAndPresetRow(
                     seed = 110
                 ) {
                     Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onZoom15x() }
-                            .background(
-                                if (is15xActive) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.85f), accentColor.copy(alpha = 0.65f)))
-                                else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))),
-                                RoundedCornerShape(10.dp)
-                            )
-                            .then(
-                                if (!isProMode && isChristmasTheme) {
-                                    Modifier.christmasCandyCaneBorder(
-                                        width = 1.5.dp,
-                                        shape = RoundedCornerShape(10.dp),
-                                        stripePeriod = 10.dp
-                                    )
-                                } else {
-                                    Modifier.border(
-                                        1.dp,
-                                        if (is15xActive) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.70f), accentColor))
-                                        else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.10f))),
-                                        RoundedCornerShape(10.dp)
-                                    )
-                                }
-                            )
-                            .padding(horizontal = 12.dp),
+                        modifier = if (isClassic) {
+                            Modifier
+                                .nostalgiaZoomPill(
+                                    enabled = true,
+                                    selected = is15xActive,
+                                    accentColor = accentColor,
+                                    size = 38.dp
+                                )
+                                .clickable { onZoom15x() }
+                        } else {
+                            Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onZoom15x() }
+                                .background(
+                                    if (is15xActive) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.85f), accentColor.copy(alpha = 0.65f)))
+                                    else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .then(
+                                    if (!isProMode && isChristmasTheme) {
+                                        Modifier.christmasCandyCaneBorder(
+                                            width = 1.5.dp,
+                                            shape = RoundedCornerShape(10.dp),
+                                            stripePeriod = 10.dp
+                                        )
+                                    } else {
+                                        Modifier.border(
+                                            1.dp,
+                                            if (is15xActive) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.70f), accentColor))
+                                            else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.10f))),
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                    }
+                                )
+                                .padding(horizontal = 12.dp)
+                        },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "15x",
-                            color = if (is15xActive) Color.Black else Color.White,
+                            color = if (is15xActive) NostalgiaStyle.PureBlack else Color.White,
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp
@@ -8116,37 +9353,48 @@ fun BottomCardLensAndPresetRow(
                     seed = 111
                 ) {
                     Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onZoom50x() }
-                            .background(
-                                if (is50xActive) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.85f), accentColor.copy(alpha = 0.65f)))
-                                else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))),
-                                RoundedCornerShape(10.dp)
-                            )
-                            .then(
-                                if (!isProMode && isChristmasTheme) {
-                                    Modifier.christmasCandyCaneBorder(
-                                        width = 1.5.dp,
-                                        shape = RoundedCornerShape(10.dp),
-                                        stripePeriod = 10.dp
-                                    )
-                                } else {
-                                    Modifier.border(
-                                        1.dp,
-                                        if (is50xActive) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.70f), accentColor))
-                                        else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.10f))),
-                                        RoundedCornerShape(10.dp)
-                                    )
-                                }
-                            )
-                            .padding(horizontal = 12.dp),
+                        modifier = if (isClassic) {
+                            Modifier
+                                .nostalgiaZoomPill(
+                                    enabled = true,
+                                    selected = is50xActive,
+                                    accentColor = accentColor,
+                                    size = 38.dp
+                                )
+                                .clickable { onZoom50x() }
+                        } else {
+                            Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onZoom50x() }
+                                .background(
+                                    if (is50xActive) Brush.verticalGradient(listOf(accentColor.copy(alpha = 0.85f), accentColor.copy(alpha = 0.65f)))
+                                    else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.14f), Color.White.copy(alpha = 0.05f))),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .then(
+                                    if (!isProMode && isChristmasTheme) {
+                                        Modifier.christmasCandyCaneBorder(
+                                            width = 1.5.dp,
+                                            shape = RoundedCornerShape(10.dp),
+                                            stripePeriod = 10.dp
+                                        )
+                                    } else {
+                                        Modifier.border(
+                                            1.dp,
+                                            if (is50xActive) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.70f), accentColor))
+                                            else Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.10f))),
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                    }
+                                )
+                                .padding(horizontal = 12.dp)
+                        },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "50x",
-                            color = if (is50xActive) Color.Black else Color.White,
+                            color = if (is50xActive) NostalgiaStyle.PureBlack else Color.White,
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp
@@ -8176,6 +9424,9 @@ fun QuickZoomPillRow(
     visualStyleEffect: String = "liquid_glass",
     onDraggingChange: ((Boolean) -> Unit)? = null
 ) {
+    val isClassic = visualStyleEffect == "classic"
+    val is15xSelected = kotlin.math.abs(zoomRatio - 15f) < 0.5f
+    val is50xSelected = kotlin.math.abs(zoomRatio - 50f) < 1f
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
@@ -8183,27 +9434,33 @@ fun QuickZoomPillRow(
     ) {
         // 15x Button
         Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .clickable { onZoomSelect(15f) }
-                .background(
-                    if (kotlin.math.abs(zoomRatio - 15f) < 0.5f) accentColor else Color.Black.copy(alpha = 0.6f),
-                    RoundedCornerShape(20.dp)
-                )
-                .border(
-                    1.dp,
-                    if (kotlin.math.abs(zoomRatio - 15f) < 0.5f) accentColor else Color.White.copy(alpha = 0.35f),
-                    RoundedCornerShape(20.dp)
-                )
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+            modifier = if (isClassic) {
+                Modifier
+                    .nostalgiaZoomPill(enabled = true, selected = is15xSelected, accentColor = accentColor, size = 38.dp)
+                    .clickable { onZoomSelect(15f) }
+            } else {
+                Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable { onZoomSelect(15f) }
+                    .background(
+                        if (is15xSelected) accentColor else Color.Black.copy(alpha = 0.6f),
+                        RoundedCornerShape(20.dp)
+                    )
+                    .border(
+                        1.dp,
+                        if (is15xSelected) accentColor else Color.White.copy(alpha = 0.35f),
+                        RoundedCornerShape(20.dp)
+                    )
+                    .padding(horizontal = 11.dp, vertical = 7.dp)
+            },
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = "15x",
-                color = if (kotlin.math.abs(zoomRatio - 15f) < 0.5f) Color.Black else Color.White,
+                color = if (is15xSelected) NostalgiaStyle.PureBlack else Color.White,
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = if (isClassic) 11.sp else 12.sp
                 )
             )
         }
@@ -8224,27 +9481,33 @@ fun QuickZoomPillRow(
 
         // 50x Button
         Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .clickable { onZoomSelect(50f) }
-                .background(
-                    if (kotlin.math.abs(zoomRatio - 50f) < 1f) accentColor else Color.Black.copy(alpha = 0.6f),
-                    RoundedCornerShape(20.dp)
-                )
-                .border(
-                    1.dp,
-                    if (kotlin.math.abs(zoomRatio - 50f) < 1f) accentColor else Color.White.copy(alpha = 0.35f),
-                    RoundedCornerShape(20.dp)
-                )
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+            modifier = if (isClassic) {
+                Modifier
+                    .nostalgiaZoomPill(enabled = true, selected = is50xSelected, accentColor = accentColor, size = 38.dp)
+                    .clickable { onZoomSelect(50f) }
+            } else {
+                Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable { onZoomSelect(50f) }
+                    .background(
+                        if (is50xSelected) accentColor else Color.Black.copy(alpha = 0.6f),
+                        RoundedCornerShape(20.dp)
+                    )
+                    .border(
+                        1.dp,
+                        if (is50xSelected) accentColor else Color.White.copy(alpha = 0.35f),
+                        RoundedCornerShape(20.dp)
+                    )
+                    .padding(horizontal = 11.dp, vertical = 7.dp)
+            },
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = "50x",
-                color = if (kotlin.math.abs(zoomRatio - 50f) < 1f) Color.Black else Color.White,
+                color = if (is50xSelected) NostalgiaStyle.PureBlack else Color.White,
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = if (isClassic) 11.sp else 12.sp
                 )
             )
         }
@@ -8460,6 +9723,7 @@ fun LiquidGlassZoomSlider(
 ) {
     val isGlass = visualStyleEffect == "liquid_glass"
     val isOpaque = visualStyleEffect == "opaque"
+    val isClassic = visualStyleEffect == "classic" // "Nostalgia": stile v8, angoli piccoli invece della pillola
 
     val minZ by rememberUpdatedState(minZoomRatio)
     val maxZ by rememberUpdatedState(maxZoomRatio)
@@ -8529,7 +9793,7 @@ fun LiquidGlassZoomSlider(
     val trackH = 10.dp
     val thumbW = 60.dp
     val thumbH = 36.dp
-    val pill = RoundedCornerShape(percent = 50)
+    val pill = if (isClassic) RoundedCornerShape(10.dp) else RoundedCornerShape(percent = 50)
 
     BoxWithConstraints(
         modifier
@@ -8606,9 +9870,13 @@ fun LiquidGlassZoomSlider(
                             shape = pill
                         )
                         isOpaque -> Modifier
-                            .shadow(elevation = 3.dp, shape = pill)
+                            .perfShadow(elevation = 3.dp, shape = pill)
                             .clip(pill)
                             .background(Color.White)
+                        isClassic -> Modifier
+                            .clip(pill)
+                            .background(NostalgiaStyle.CardDark, pill)
+                            .border(1.dp, accentColor, pill)
                         else -> Modifier // disabled
                             .clip(pill)
                             .background(Color.White.copy(alpha = 0.92f))
@@ -9046,12 +10314,17 @@ fun DynamicIsland(
     )
     val shape = RoundedCornerShape(corner)
 
-    val shimmer by rememberInfiniteTransition(label = "islandShimmer").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing)),
-        label = "shimmerPhase"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val shimmer = if (currentMode == DynamicIslandMode.AI_PROCESSING && isStarted) {
+        rememberInfiniteTransition(label = "islandShimmer").animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing)),
+            label = "shimmerPhase"
+        ).value
+    } else {
+        0f
+    }
 
     AnimatedVisibility(
         visible = currentMode != null,
@@ -9080,7 +10353,7 @@ fun DynamicIsland(
                 }
                 .animateContentSize(spring(dampingRatio = 0.78f, stiffness = 380f))
                 .widthIn(max = minOf(380.dp, (containerWidthDp - 24.dp).coerceAtLeast(220.dp)))
-                .shadow(
+                .perfShadow(
                     elevation = 14.dp,
                     shape = shape,
                     ambientColor = tint.copy(alpha = 0.35f),
@@ -9167,11 +10440,15 @@ fun DynamicIsland(
 
                     DynamicIslandMode.VIDEO -> {
                         val dotColor = if (isLockMode) lockCyan else recRed
-                        val pulse by rememberInfiniteTransition(label = "recPulse").animateFloat(
-                            initialValue = 0.35f, targetValue = 1f,
-                            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-                            label = "recPulseAlpha"
-                        )
+                        val pulse = if (isStarted) {
+                            rememberInfiniteTransition(label = "recPulse").animateFloat(
+                                initialValue = 0.35f, targetValue = 1f,
+                                animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+                                label = "recPulseAlpha"
+                            ).value
+                        } else {
+                            1f
+                        }
                         SplitRow(
                             gap, headerMod,
                             leading = {
@@ -9641,9 +10918,40 @@ fun DynamicIsland(
     }
 }
 
+private val sharedGeminiHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder().build()
+}
+
+@Composable
+private fun RecordingPulseDot() {
+    val isStarted = rememberIsLifecycleStarted()
+    val alpha = if (isStarted) {
+        val pulseTransition = rememberInfiniteTransition(label = "rec_pulse")
+        pulseTransition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 800, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "rec_alpha"
+        ).value
+    } else {
+        1.0f
+    }
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .clip(CircleShape)
+            .graphicsLayer { this.alpha = alpha }
+            .background(Color.White)
+    )
+}
+
 @Composable
 private fun IslandWaveform(color: Color) {
-    val t = rememberInfiniteTransition(label = "islandWave")
+    val isStarted = rememberIsLifecycleStarted()
+    val t = if (isStarted) rememberInfiniteTransition(label = "islandWave") else null
     val specs = listOf(380 to 0, 320 to 90, 420 to 180, 350 to 40)
     Row(
         Modifier.height(16.dp),
@@ -9651,13 +10959,24 @@ private fun IslandWaveform(color: Color) {
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         specs.forEachIndexed { i, (dur, delay) ->
-            val h by t.animateFloat(
-                initialValue = 4f,
-                targetValue = 15f,
-                animationSpec = infiniteRepeatable(tween(dur, delayMillis = delay), RepeatMode.Reverse),
-                label = "wave$i"
+            val h = if (t != null) {
+                t.animateFloat(
+                    initialValue = 4f,
+                    targetValue = 15f,
+                    animationSpec = infiniteRepeatable(tween(dur, delayMillis = delay), RepeatMode.Reverse),
+                    label = "wave$i"
+                ).value
+            } else {
+                8f
+            }
+            Box(
+                Modifier
+                    .width(2.5.dp)
+                    .height(15.dp)
+                    .graphicsLayer { scaleY = (h / 15f).coerceIn(0.2f, 1f) }
+                    .clip(RoundedCornerShape(50))
+                    .background(color)
             )
-            Box(Modifier.width(2.5.dp).height(h.dp).clip(RoundedCornerShape(50)).background(color))
         }
     }
 }
@@ -9665,12 +10984,17 @@ private fun IslandWaveform(color: Color) {
 /** progress = null -> arco che ruota; progress 0..1 -> anello determinato */
 @Composable
 private fun IslandProgressRing(progress: Float?, tint: Color, modifier: Modifier = Modifier) {
-    val spin by rememberInfiniteTransition(label = "ringSpin").animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
-        label = "ringSpinAngle"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val spin = if (progress == null && isStarted) {
+        rememberInfiniteTransition(label = "ringSpin").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+            label = "ringSpinAngle"
+        ).value
+    } else {
+        0f
+    }
     val p by animateFloatAsState(progress ?: 0f, tween(300), label = "ringProgress")
     Canvas(modifier) {
         val sw = 2.dp.toPx()
@@ -10080,7 +11404,7 @@ suspend fun executeGeminiRawPipeline(
     shootingMode: String,
     onStatusUpdate: (String) -> Unit
 ): Bitmap = withContext(Dispatchers.IO) {
-    val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+    val apiKey = com.example.ui.camera.GeminiKey.get()
     val hasApiKey = apiKey.isNotBlank() && apiKey != "MY_GEMINI_API_KEY"
     
     var params: GeminiRawParams? = null
@@ -10143,7 +11467,7 @@ Please return ONLY a JSON object with this exact schema, without any markdown fo
                 onStatusUpdate("Elaborazione filtri neurali con Gemini...")
             }
 
-            val client = OkHttpClient.Builder()
+            val client = sharedGeminiHttpClient.newBuilder()
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(18, TimeUnit.SECONDS)
                 .writeTimeout(12, TimeUnit.SECONDS)
@@ -10293,12 +11617,13 @@ suspend fun applyGeminiPipelineParameters(
             norm = Math.pow(norm.toDouble(), gamma.toDouble()).toFloat()
         }
         
+        // il nero resta nero e il bianco resta bianco
         if (norm < 0.35f) {
             val factor = (1.0f - norm / 0.35f)
-            norm += shadowLift * factor * factor
+            norm += shadowLift * factor * factor * (norm / 0.35f)
         } else if (norm > 0.65f) {
-            val factor = (norm - 0.65f) / 0.35f
-            norm -= highlightCompression * factor * factor
+            val factor = ((norm - 0.65f) / 0.35f).coerceIn(0f, 1f)
+            norm -= highlightCompression * factor * factor * (1f - factor)
         }
         
         if (contrast != 1.0f) {
@@ -10467,14 +11792,14 @@ fun Bitmap.toJpegBase64(): String {
 }
 
 suspend fun getGeminiImageDescription(bitmap: Bitmap): String = withContext(Dispatchers.IO) {
-    val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+    val apiKey = com.example.ui.camera.GeminiKey.get()
     if (apiKey == "MY_GEMINI_API_KEY" || apiKey.isBlank()) {
         throw IllegalStateException("API key is missing or blank")
     }
     
     val base64Image = bitmap.toJpegBase64()
     
-    val client = OkHttpClient.Builder()
+    val client = sharedGeminiHttpClient.newBuilder()
         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -10517,14 +11842,14 @@ suspend fun getGeminiImageDescription(bitmap: Bitmap): String = withContext(Disp
 }
 
 suspend fun recreateImageWithGemini(bitmap: Bitmap): Bitmap = withContext(Dispatchers.IO) {
-    val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+    val apiKey = com.example.ui.camera.GeminiKey.get()
     if (apiKey == "MY_GEMINI_API_KEY" || apiKey.isBlank()) {
         throw IllegalStateException("API key is missing or blank")
     }
 
     val base64Image = bitmap.scaleForGemini(1024).toJpegBase64()
 
-    val client = OkHttpClient.Builder()
+    val client = sharedGeminiHttpClient.newBuilder()
         .connectTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -10600,12 +11925,12 @@ suspend fun recreateImageWithGemini(bitmap: Bitmap): Bitmap = withContext(Dispat
 }
 
 suspend fun generateGeminiRecreatedImage(prompt: String): Bitmap = withContext(Dispatchers.IO) {
-    val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+    val apiKey = com.example.ui.camera.GeminiKey.get()
     if (apiKey == "MY_GEMINI_API_KEY" || apiKey.isBlank()) {
         throw IllegalStateException("API key is missing or blank")
     }
     
-    val client = OkHttpClient.Builder()
+    val client = sharedGeminiHttpClient.newBuilder()
         .connectTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -10675,14 +12000,14 @@ suspend fun generateGeminiRecreatedImage(prompt: String): Bitmap = withContext(D
 }
 
 suspend fun getGeminiSmartToneAdjustments(bitmap: Bitmap): SmartToneAdjustments = withContext(Dispatchers.IO) {
-    val apiKey = com.example.BuildConfig.GEMINI_API_KEY
+    val apiKey = com.example.ui.camera.GeminiKey.get()
     if (apiKey == "MY_GEMINI_API_KEY" || apiKey.isBlank()) {
         throw IllegalStateException("API key is missing or blank")
     }
     
     val base64Image = bitmap.toJpegBase64()
     
-    val client = OkHttpClient.Builder()
+    val client = sharedGeminiHttpClient.newBuilder()
         .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -10764,6 +12089,7 @@ data class SmartToneAdjustments(
 
 @Composable
 private fun SettingsPanel(
+    onOpenProfile: () -> Unit,
     accentColorVal: Long,
     onAccentColorValChange: (Long) -> Unit,
     selectedLanguage: String,
@@ -10774,6 +12100,8 @@ private fun SettingsPanel(
     onWatermarkEnabledChange: (Boolean) -> Unit,
     isStabilizationEnabled: Boolean,
     onStabilizationEnabledChange: (Boolean) -> Unit,
+    isPhotoHorizonLevelEnabled: Boolean = false,
+    onPhotoHorizonLevelEnabledChange: (Boolean) -> Unit = {},
     isSeamlessZoomEnabled: Boolean,
     onSeamlessZoomEnabledChange: (Boolean) -> Unit,
     isGeminiRawPipelineEnabled: Boolean,
@@ -10822,6 +12150,7 @@ private fun SettingsPanel(
     fun toggle(id: String) { expanded = if (expanded == id) null else id }
 
     val context = LocalContext.current
+    var selectedAppIcon by remember { mutableStateOf(AppIconManager.getSelectedIcon(context)) }
     var enteredCode by rememberSaveable { mutableStateOf(CameraPreferences.getEnteredCode(context)) }
     var codeInput by rememberSaveable { mutableStateOf(enteredCode) }
     var codeMessage by remember { mutableStateOf<String?>(null) }
@@ -10846,6 +12175,7 @@ private fun SettingsPanel(
     val panelBackground = when {
         isChristmasTheme -> XmasBg
         visualStyleEffect == "opaque" -> Color(0xFF0D0D10)
+        visualStyleEffect == "classic" -> NostalgiaStyle.PureBlack
         visualStyleEffect == "disabled" -> Color(0xFF000000)
         else -> Color(0xFF0B0C10)
     }
@@ -10861,14 +12191,23 @@ private fun SettingsPanel(
     val accentName = colorsList.firstOrNull { it.first == accentColorVal }?.second ?: ""
     val liquidLabel = trans("XP Glass", "XP Glass", "XP Glass", "XP Glass", "XP Glass", "XP Glass")
     val opaqueLabel = trans("Opaque", "Opaco", "Opaque", "Opak", "Opaco", "Матовый")
+    val classicLabel = trans("Nostalgia", "Nostalgia", "Nostalgie", "Nostalgie", "Nostalgia", "Ностальгия")
     val offLabel = trans("Off", "Disattivato", "Désactivé", "Aus", "Desactivado", "Выкл")
     val styleName = when (visualStyleEffect) {
         "opaque" -> opaqueLabel
+        "classic" -> classicLabel
         "disabled" -> offLabel
         else -> liquidLabel
     }
 
-    Box(Modifier.fillMaxSize().background(if (isChristmasTheme) XmasBg else Color.Black)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(if (isChristmasTheme) XmasBg else Color.Black)
+            .touchProbe("Settings", Color.Yellow)
+            .ignoreTouchesWhen(closing)
+            .blockTouchThrough()   // la preview sotto non deve ricevere tap/pinch
+    ) {
         AnimatedVisibility(
             visible = open,
             enter = expandVertically(
@@ -10907,20 +12246,33 @@ private fun SettingsPanel(
                             color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            "cameraXP • V 5.1.1",
+                            "cameraXP • V 5.2",
                             color = accentColor.copy(alpha = 0.75f), fontSize = 12.sp, fontWeight = FontWeight.SemiBold
                         )
                     }
-                    Box(
-                        Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.10f))
-                            .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                            .bounceClick { close() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Default.Close, "Close", tint = Color.White, modifier = Modifier.size(20.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val profileRev by UserProfiles.revision.collectAsState()
+                        val activeProfile = remember(profileRev) { UserProfiles.getActiveProfile(context) }
+                        ProfileEntryButton(
+                            accentColor = accentColor,
+                            hasActiveProfile = activeProfile != null,
+                            avatarEmoji = activeProfile?.avatarEmoji,
+                            avatarColorArgb = activeProfile?.avatarColorArgb,
+                            avatarPhotoPath = activeProfile?.avatarPhotoPath,
+                            avatarFile = ProfileAssetStore.file(context, activeProfile?.avatarFile),
+                            onClick = onOpenProfile
+                        )
+                        Box(
+                            Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.10f))
+                                .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                                .bounceClick { close() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Close, "Close", tint = Color.White, modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
 
@@ -10958,7 +12310,7 @@ private fun SettingsPanel(
                                 trans("What's new", "Novità", "Nouveautés", "Neuigkeiten", "Novedades", "Что нового"),
                                 color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold
                             )
-                            Text("V 5.1.1", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
+                            Text("V 5.2", color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp)
                         }
                         Icon(
                             Icons.Default.KeyboardArrowDown, null,
@@ -10980,23 +12332,56 @@ private fun SettingsPanel(
                         modifier = Modifier.staggeredReveal(index = 2)
                     ) {
                         SettingsLabel(trans("Visual style", "Stile visivo", "Style visuel", "Visueller Stil", "Estilo visual", "Визуальный стиль"))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            StyleTile(!isChristmasTheme && visualStyleEffect == "liquid_glass", Icons.Default.AutoAwesome, liquidLabel, accentColor,
-                                {
-                                    if (isChristmasTheme) onChristmasThemeChange(false)
-                                    onVisualStyleEffectChange("liquid_glass")
-                                }, Modifier.weight(1f))
-                            StyleTile(!isChristmasTheme && visualStyleEffect == "opaque", Icons.Default.Palette, opaqueLabel, accentColor,
-                                {
-                                    if (isChristmasTheme) onChristmasThemeChange(false)
-                                    onVisualStyleEffectChange("opaque")
-                                }, Modifier.weight(1f))
-                            StyleTile(!isChristmasTheme && visualStyleEffect == "disabled", Icons.Default.Close, offLabel, accentColor,
-                                {
-                                    if (isChristmasTheme) onChristmasThemeChange(false)
-                                    onVisualStyleEffectChange("disabled")
-                                }, Modifier.weight(1f))
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                StyleTile(!isChristmasTheme && visualStyleEffect == "liquid_glass", Icons.Default.AutoAwesome, liquidLabel, accentColor,
+                                    {
+                                        if (isChristmasTheme) onChristmasThemeChange(false)
+                                        onVisualStyleEffectChange("liquid_glass")
+                                    }, Modifier.weight(1f).testTag("style_tile_liquid_glass"))
+                                StyleTile(!isChristmasTheme && visualStyleEffect == "opaque", Icons.Default.Palette, opaqueLabel, accentColor,
+                                    {
+                                        if (isChristmasTheme) onChristmasThemeChange(false)
+                                        onVisualStyleEffectChange("opaque")
+                                    }, Modifier.weight(1f).testTag("style_tile_opaque"))
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                StyleTile(!isChristmasTheme && visualStyleEffect == "classic", Icons.Default.History, classicLabel, accentColor,
+                                    {
+                                        if (isChristmasTheme) onChristmasThemeChange(false)
+                                        onVisualStyleEffectChange("classic")
+                                    }, Modifier.weight(1f).testTag("style_tile_classic"))
+                                StyleTile(!isChristmasTheme && visualStyleEffect == "disabled", Icons.Default.Close, offLabel, accentColor,
+                                    {
+                                        if (isChristmasTheme) onChristmasThemeChange(false)
+                                        onVisualStyleEffectChange("disabled")
+                                    }, Modifier.weight(1f).testTag("style_tile_disabled"))
+                            }
                         }
+                        SettingsSwitchRow(
+                            title = trans(
+                                "Smooth animations",
+                                "Animazioni fluide",
+                                "Animations fluides",
+                                "Flüssige Animationen",
+                                "Animaciones fluidas",
+                                "Плавная анимация"
+                            ),
+                            subtitle = trans(
+                                "Simplifies live glass, blur, and shadows for better performance",
+                                "Semplifica vetro live, blur e ombre per migliorare la fluidità",
+                                "Simplifie le verre, le flou et les ombres pour plus de fluidité",
+                                "Vereinfacht Glas, Unschärfe und Schatten für bessere Leistung",
+                                "Simplifica cristal, desenfoque y sombras para mayor fluidez",
+                                "Упрощает стекло, размытие и тени для высокой плавности"
+                            ),
+                            checked = PerfTier.lowEnd,
+                            onChange = { enabled ->
+                                PerfTier.override = enabled
+                                CameraPreferences.setSmoothAnimationsOverride(context, enabled)
+                            },
+                            accent = if (isChristmasTheme) ChristmasGold else accentColor
+                        )
                         SettingsLabel(trans("Seasonal Theme", "Tema Stagionale", "Thème saisonnier", "Saisonthema", "Tema de temporada", "Сезонная тема"))
                         Row(
                             modifier = Modifier
@@ -11067,6 +12452,42 @@ private fun SettingsPanel(
                                 }
                             }
                         }
+                        SettingsLabel(trans("Icons", "Icone", "Icônes", "Symbole", "Iconos", "Иконки"))
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            AppIconOption.entries.chunked(2).forEach { rowOptions ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    rowOptions.forEach { option ->
+                                        AppIconTile(
+                                            option = option,
+                                            selected = selectedAppIcon == option,
+                                            accent = if (isChristmasTheme) ChristmasGold else accentColor,
+                                            onClick = {
+                                                if (selectedAppIcon != option) {
+                                                    selectedAppIcon = option
+                                                    AppIconManager.applyIcon(context, option)
+                                                    Toast.makeText(
+                                                        context,
+                                                        trans(
+                                                            "App icon changed to ${option.label}",
+                                                            "Icona app impostata su ${option.label}",
+                                                            "Icône changée en ${option.label}",
+                                                            "App-Symbol geändert: ${option.label}",
+                                                            "Icono cambiado a ${option.label}",
+                                                            "Иконка изменена на ${option.label}"
+                                                        ),
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // 2) FOTOCAMERA
@@ -11091,6 +12512,11 @@ private fun SettingsPanel(
                             title = trans("AI & OIS stabilization", "Stabilizzazione AI & OIS", "Stabilisation IA & OIS", "KI- & OIS-Stabilisierung", "Estabilización IA y OIS", "ИИ и OIS стабилизация"),
                             subtitle = trans("Reduces optical shake dynamically up to 15%", "Riduce vibrazioni ottiche fino al 15%", "Réduit le flou de bougé", "Optische Verwacklungen reduzieren", "Reduce la vibración óptica", "Динамически снижает дрожание"),
                             checked = isStabilizationEnabled, onChange = onStabilizationEnabledChange, accent = accentColor
+                        )
+                        SettingsSwitchRow(
+                            title = trans("Level horizon on photos", "Livella orizzonte sulle foto", "Redresser l'horizon (photo)", "Horizont bei Fotos ausrichten", "Nivelar horizonte en fotos", "Выравнивать горизонт на фото"),
+                            subtitle = trans("Off by default: crops and re-compresses JPEG", "Spento di default: applica crop e seconda compressione JPEG", "Désactivé par défaut : recadre et recompresse", "Standardmäßig aus: beschneidet und komprimiert neu", "Desactivado por defecto: recorta y recomprime JPEG", "Выкл. по умолч.: обрезка и повторное сжатие JPEG"),
+                            checked = isPhotoHorizonLevelEnabled, onChange = onPhotoHorizonLevelEnabledChange, accent = accentColor
                         )
                         SettingsSwitchRow(
                             title = trans("Seamless lens transition", "Transizione lenti fluida", "Transition d'objectif fluide", "Fließender Objektivwechsel", "Transición de lente fluida", "Плавный переход объектива"),
@@ -11329,40 +12755,65 @@ private fun SettingsPanel(
                                     CameraPreferences.setEnteredCode(context, trimmed)
                                     enteredCode = trimmed
                                     codeInput = trimmed
-                                    val result = CameraPreferences.redeemChristmasCode(context, trimmed)
-                                    codeIsWarning = result == CameraPreferences.ChristmasRedeem.ALREADY_REDEEMED ||
-                                        result == CameraPreferences.ChristmasRedeem.OUT_OF_SEASON
-                                    codeMessage = when (result) {
-                                        CameraPreferences.ChristmasRedeem.SUCCESS -> {
-                                            onChristmasThemeChange(true)
+                                    val frameResult = CameraPreferences.redeemMoonCatFrameCode(context, trimmed)
+                                    if (frameResult != CameraPreferences.FrameCodeRedeem.WRONG_CODE) {
+                                        codeIsWarning = frameResult == CameraPreferences.FrameCodeRedeem.ALREADY_REDEEMED
+                                        codeMessage = if (frameResult == CameraPreferences.FrameCodeRedeem.SUCCESS) {
                                             trans(
-                                                "Christmas theme unlocked! Usable until 6 January.",
-                                                "Tema natalizio sbloccato! Utilizzabile fino al 6 gennaio.",
-                                                "Thème de Noël débloqué ! Utilisable jusqu'au 6 janvier.",
-                                                "Weihnachtsthema freigeschaltet! Nutzbar bis zum 6. Januar.",
-                                                "¡Tema navideño desbloqueado! Disponible hasta el 6 de enero.",
-                                                "Рождественская тема открыта! Доступна до 6 января."
+                                                "Moon Cat frame unlocked! Select it in Profile -> Customize.",
+                                                "Cornice Gatto Luna sbloccata! Selezionala in Profilo -> Personalizza.",
+                                                "Cadre Chat Lune débloqué ! Sélectionnez-le dans Profil -> Personnaliser.",
+                                                "Mondkatze-Rahmen freigeschaltet! In Profil -> Anpassen wählen.",
+                                                "¡Marco Gato Luna desbloqueado! Elígelo en Perfil -> Personalizar.",
+                                                "Рамка «Кот и луна» открыта! Выберите её в Профиле."
+                                            )
+                                        } else {
+                                            trans(
+                                                "Moon Cat frame already unlocked.",
+                                                "Cornice Gatto Luna già sbloccata.",
+                                                "Cadre Chat Lune déjà débloqué.",
+                                                "Mondkatze-Rahmen bereits freigeschaltet.",
+                                                "Marco Gato Luna ya desbloqueado.",
+                                                "Рамка «Кот и луна» уже открыта."
                                             )
                                         }
-                                        CameraPreferences.ChristmasRedeem.ALREADY_REDEEMED -> trans(
-                                            "Christmas theme already redeemed.",
-                                            "Tema natalizio già riscattato.",
-                                            "Thème de Noël déjà utilisé.",
-                                            "Weihnachtsthema bereits eingelöst.",
-                                            "Tema navideño ya canjeado.",
-                                            "Рождественская тема уже активирована."
-                                        )
-                                        CameraPreferences.ChristmasRedeem.OUT_OF_SEASON -> trans(
-                                            "The code can be redeemed from 1 December to 6 January.",
-                                            "Il codice si riscatta dal 1° dicembre al 6 gennaio.",
-                                            "Le code est valable du 1er décembre au 6 janvier.",
-                                            "Der Code ist vom 1. Dezember bis zum 6. Januar einlösbar.",
-                                            "El código se canjea del 1 de diciembre al 6 de enero.",
-                                            "Код можно активировать с 1 декабря по 6 января."
-                                        )
-                                        CameraPreferences.ChristmasRedeem.WRONG_CODE -> null
+                                        codeSavedFeedback = true
+                                    } else {
+                                        val result = CameraPreferences.redeemChristmasCode(context, trimmed)
+                                        codeIsWarning = result == CameraPreferences.ChristmasRedeem.ALREADY_REDEEMED ||
+                                            result == CameraPreferences.ChristmasRedeem.OUT_OF_SEASON
+                                        codeMessage = when (result) {
+                                            CameraPreferences.ChristmasRedeem.SUCCESS -> {
+                                                onChristmasThemeChange(true)
+                                                trans(
+                                                    "Christmas theme unlocked! Usable until 6 January.",
+                                                    "Tema natalizio sbloccato! Utilizzabile fino al 6 gennaio.",
+                                                    "Thème de Noël débloqué ! Utilisable jusqu'au 6 janvier.",
+                                                    "Weihnachtsthema freigeschaltet! Nutzbar bis zum 6. Januar.",
+                                                    "¡Tema navideño desbloqueado! Disponible hasta el 6 de enero.",
+                                                    "Рождественская тема открыта! Доступна до 6 января."
+                                                )
+                                            }
+                                            CameraPreferences.ChristmasRedeem.ALREADY_REDEEMED -> trans(
+                                                "Christmas theme already redeemed.",
+                                                "Tema natalizio già riscattato.",
+                                                "Thème de Noël déjà utilisé.",
+                                                "Weihnachtsthema bereits eingelöst.",
+                                                "Tema navideño ya canjeado.",
+                                                "Рождественская тема уже активирована."
+                                            )
+                                            CameraPreferences.ChristmasRedeem.OUT_OF_SEASON -> trans(
+                                                "The code can be redeemed from 1 December to 6 January.",
+                                                "Il codice si riscatta dal 1° dicembre al 6 gennaio.",
+                                                "Le code est valable du 1er décembre au 6 janvier.",
+                                                "Der Code ist vom 1. Dezember bis zum 6. Januar einlösbar.",
+                                                "El código se canjea del 1 de diciembre al 6 de enero.",
+                                                "Код можно активировать с 1 декабря по 6 января."
+                                            )
+                                            CameraPreferences.ChristmasRedeem.WRONG_CODE -> null
+                                        }
+                                        codeSavedFeedback = true
                                     }
-                                    codeSavedFeedback = true
                                 },
                                 shape = CircleShape,
                                 colors = ButtonDefaults.buttonColors(
@@ -11408,7 +12859,7 @@ private fun SettingsPanel(
                     )
 
                     Text(
-                        "cameraXP by pedrotech33 · V 5.1.1",
+                        "cameraXP by pedrotech33 · V 5.2",
                         color = if (isChristmasTheme) ChristmasIceWhite.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.3f),
                         fontSize = 11.sp, letterSpacing = 1.sp,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
@@ -11630,7 +13081,7 @@ private fun UpdatesFullBleedAccordion(
                     modifier = Modifier
                         .widthIn(max = 380.dp)
                         .fillMaxWidth()
-                        .aspectRatio(716f / 680f)
+                        .aspectRatio(1f)
                         .clip(expandedShape)
                         .christmasCandyCaneBorder(
                             enabled = isChristmasTheme,
@@ -11641,7 +13092,7 @@ private fun UpdatesFullBleedAccordion(
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.cameraxp_update_card),
-                        contentDescription = "cameraXP v5.1.1",
+                        contentDescription = "cameraXP v5.2",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -11925,6 +13376,7 @@ private fun StyleTile(
         Icon(icon, null, tint = if (selected) accent else Color.White.copy(alpha = 0.7f), modifier = Modifier.size(22.dp))
         Text(
             label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             color = if (selected) Color.White else Color.White.copy(alpha = 0.7f)
         )
     }
@@ -11951,6 +13403,74 @@ private fun AccentSwatch(color: Color, selected: Boolean, onClick: () -> Unit) {
                 tint = if (color == Color(0xFFFFD54F)) Color.Black else Color.White,
                 modifier = Modifier.size(18.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun AppIconTile(
+    option: AppIconOption,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 68.dp)
+            .testTag("app_icon_${option.id}")
+            .clip(shape)
+            .background(if (selected) accent.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f))
+            .border(1.5.dp, if (selected) accent else Color.White.copy(alpha = 0.10f), shape)
+            .bounceClick { onClick() }
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black)
+                .border(
+                    1.dp,
+                    if (selected) accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
+                    RoundedCornerShape(12.dp)
+                )
+        ) {
+            Image(
+                painter = painterResource(id = option.previewRes),
+                contentDescription = option.label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = option.label,
+                fontSize = 12.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (selected) Color.White else Color.White.copy(alpha = 0.8f)
+            )
+        }
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = Color.Black,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
         }
     }
 }
@@ -12022,7 +13542,13 @@ private fun SettingsSwitchRow(
         Box(
             Modifier.size(width = 48.dp, height = 28.dp).clip(CircleShape).background(track).padding(3.dp)
         ) {
-            Box(Modifier.offset(x = thumbX).size(22.dp).clip(CircleShape).background(Color.White))
+            Box(
+                Modifier
+                    .graphicsLayer { translationX = thumbX.toPx() }
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
         }
     }
 }
@@ -12837,7 +14363,7 @@ fun WhatsNewDialog(
 ) {
     val motion = rememberMotionDialogState()
     var currentPage by remember { mutableIntStateOf(0) }
-    val totalPages = 5
+    val totalPages = WHATS_NEW_V52_PAGES
 
     Dialog(
         onDismissRequest = { motion.close() },
@@ -12943,40 +14469,14 @@ fun WhatsNewDialog(
                         }
                     }
 
-                    // V 5.1.1 Pages
+                    // V 5.2 Pages
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(top = 68.dp, bottom = 84.dp, start = 24.dp, end = 24.dp)
                     ) {
                         MotionContent(target = currentPage) { page ->
-                            when (page) {
-                                0 -> WhatsNewPageV51(accentColor = accentColor, trans = trans)
-                                1 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1.1",
-                                    headline = "Scan & Explore",
-                                    indices = listOf(0, 1),
-                                    accentColor = accentColor
-                                )
-                                2 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1.1",
-                                    headline = "Gallery & Smart Camera",
-                                    indices = listOf(2, 3, 4, 5),
-                                    accentColor = accentColor
-                                )
-                                3 -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1.1",
-                                    headline = "Updates & Theme",
-                                    indices = listOf(6, 7, 8),
-                                    accentColor = accentColor
-                                )
-                                else -> WhatsNewPageV51Detail(
-                                    eyebrow = "NEW IN V5.1.1",
-                                    headline = "Platform & Performance",
-                                    indices = listOf(9, 10),
-                                    accentColor = accentColor
-                                )
-                            }
+                            WhatsNewV52Page(page = page, accentColor = accentColor, trans = trans)
                         }
                     }
 
@@ -13088,7 +14588,7 @@ private fun whatsNewV51Items(): List<WhatsNewV51Item> = listOf(
     WhatsNewV51Item(Icons.Default.TabletAndroid, "Tablet & Foldable",     "NEW",      "Adaptive layout for large screens and foldable devices — dual-pane viewfinder included.")
 )
 
-// ─── V5.1.1 Detail Pages ─────────────────────────────────────────────────────
+// ─── V5.2 Detail Pages ───────────────────────────────────────────────────────
 
 @Composable
 private fun WhatsNewPageV51Detail(
@@ -13173,12 +14673,12 @@ private fun WhatsNewPageV51(
             ) {
                 Icon(Icons.Default.AutoAwesome, null, tint = accentColor, modifier = Modifier.size(14.dp))
                 Text("cameraXP", color = Color.White, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
-                Text("V 5.1.1", color = accentColor, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold))
+                Text("V 5.2", color = accentColor, style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold))
             }
         }
 
         Text(
-            text = "What's new\nin V 5.1.1",
+            text = "What's new\nin V 5.2",
             color = Color.White,
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold, lineHeight = 32.sp)
         )

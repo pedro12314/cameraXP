@@ -47,6 +47,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import com.example.ui.motion.bounceClick
+import com.example.ui.motion.rememberIsLifecycleStarted
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -787,13 +788,18 @@ fun SceneFramingOverlay(controller: SceneFramingController, modifier: Modifier =
     val phase = controller.phase
     if (phase == FramingPhase.IDLE) return
 
-    val infinite = rememberInfiniteTransition(label = "framingPulse")
-    val pulse by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Restart),
-        label = "pulse"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val pulse = if (isStarted) {
+        val infinite = rememberInfiniteTransition(label = "framingPulse")
+        infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Restart),
+            label = "pulse"
+        ).value
+    } else {
+        0f
+    }
     val boxColor by animateColorAsState(
         targetValue = if (controller.boxLocked) FramingGreen else FramingYellow,
         animationSpec = tween(250),

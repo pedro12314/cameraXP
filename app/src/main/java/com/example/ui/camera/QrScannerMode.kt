@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.motion.BouncyIconButton
 import com.example.ui.motion.bounceClick
+import com.example.ui.motion.rememberIsLifecycleStarted
 import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -214,7 +215,7 @@ class QrCodeScannerEngine {
                 actionUri = "https://www.google.com/search?q=${Uri.encode(raw)}"
             )
             else -> {
-                val looksLikeUrl = raw.startsWith("http://", true) || raw.startsWith("https://", true)
+                val looksLikeUrl = raw.startsWith("http://", true) || raw.startsWith("https://", true) || raw.startsWith("cameraxp://u/", true)
                 QrScanResult(
                     rawValue = raw,
                     displayValue = display,
@@ -250,16 +251,21 @@ fun QrScannerOverlay(
     val context = LocalContext.current
     var showHistorySheet by remember { mutableStateOf(false) }
 
-    val sweepTransition = rememberInfiniteTransition(label = "qr_sweep")
-    val sweepProgress by sweepTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1700, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "qr_laser"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val sweepProgress = if (isStarted && activeResult == null) {
+        val sweepTransition = rememberInfiniteTransition(label = "qr_sweep")
+        sweepTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1700, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "qr_laser"
+        ).value
+    } else {
+        0.5f
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         // Viewfinder reticle + detected bounding box
@@ -440,7 +446,9 @@ fun QrScannerOverlay(
                     },
                     onOpenAction = { uriStr ->
                         try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uriStr)).apply {
+                            val target = Uri.parse(uriStr).normalizeScheme()
+                            require(target.scheme in setOf("http", "https", "mailto", "tel", "sms", "smsto", "geo"))
+                            val intent = Intent(Intent.ACTION_VIEW, target).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             context.startActivity(intent)

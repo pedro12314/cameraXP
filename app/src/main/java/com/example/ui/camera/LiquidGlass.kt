@@ -53,11 +53,13 @@ fun Modifier.liquidGlass(
     hazeState: HazeState? = null
 ): Modifier {
     val activeBackdrop = backdrop ?: LocalBackdrop.current
+    // fascia bassa: niente rifrazione/blur live (costosi a ogni frame), solo tinta e bordi
+    val lowEnd = com.example.ui.motion.PerfTier.lowEnd
 
     return this
         .clip(shape)
         .then(
-            if (activeBackdrop != null) {
+            if (activeBackdrop != null && !lowEnd) {
                 Modifier.drawBackdrop(
                     backdrop = activeBackdrop,
                     shape = { shape },
@@ -77,7 +79,7 @@ fun Modifier.liquidGlass(
                         drawRect(tint)
                     }
                 )
-            } else if (hazeState != null) {
+            } else if (hazeState != null && !lowEnd) {
                 val hazeStyle = if (blurRadius > 0.dp) HazeMaterials.thin() else HazeMaterials.ultraThin()
                 Modifier
                     .hazeEffect(

@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -54,7 +55,9 @@ import java.util.concurrent.TimeUnit
 
 import com.example.ui.motion.BouncyIconButton
 import com.example.ui.motion.bounceClick
+import com.example.ui.motion.perfShadow
 import com.example.ui.motion.pulse
+import com.example.ui.motion.rememberIsLifecycleStarted
 
 enum class VisualCueType {
     TILT_UP,
@@ -481,31 +484,41 @@ fun AiPoseSparkleButton(
     isAnalyzing: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "ai_button_pulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = if (isAnalyzing) 1.08f else 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse_scale"
-    )
-
-    val haloAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.2f,
-        targetValue = if (isAnalyzing) 0.8f else 0.2f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "halo_alpha"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val pulseScale: Float
+    val haloAlpha: Float
+    if (isAnalyzing && isStarted) {
+        val infiniteTransition = rememberInfiniteTransition(label = "ai_button_pulse")
+        pulseScale = infiniteTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 1.08f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "pulse_scale"
+        ).value
+        haloAlpha = infiniteTransition.animateFloat(
+            initialValue = 0.2f,
+            targetValue = 0.8f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(800, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "halo_alpha"
+        ).value
+    } else {
+        pulseScale = 1f
+        haloAlpha = 0.2f
+    }
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .scale(pulseScale)
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+            }
             .height(34.dp)
             .width(76.dp)
             .bounceClick { onClick() }
@@ -518,7 +531,7 @@ fun AiPoseSparkleButton(
                     )
                 } else Modifier
             )
-            .shadow(elevation = 6.dp, shape = RoundedCornerShape(percent = 50))
+            .perfShadow(elevation = 6.dp, shape = RoundedCornerShape(percent = 50))
             .background(
                 color = Color(0xFFFED34C), // Exact golden yellow from user screenshot
                 shape = RoundedCornerShape(percent = 50)
@@ -567,16 +580,21 @@ fun AiVisualCueOverlay(
 ) {
     if (visualCue == VisualCueType.NONE) return
 
-    val infiniteTransition = rememberInfiniteTransition(label = "cue_anim")
-    val offsetAnim by infiniteTransition.animateFloat(
-        initialValue = -8f,
-        targetValue = 8f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(700, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "cue_offset"
-    )
+    val isStarted = rememberIsLifecycleStarted()
+    val offsetAnim = if (isStarted) {
+        val infiniteTransition = rememberInfiniteTransition(label = "cue_anim")
+        infiniteTransition.animateFloat(
+            initialValue = -8f,
+            targetValue = 8f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(700, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "cue_offset"
+        ).value
+    } else {
+        0f
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -586,7 +604,9 @@ fun AiVisualCueOverlay(
             VisualCueType.TILT_UP -> {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.offset(y = (-40).dp + offsetAnim.dp)
+                    modifier = Modifier
+                        .offset(y = (-40).dp)
+                        .graphicsLayer { translationY = offsetAnim.dp.toPx() }
                 ) {
                     Icon(
                         imageVector = Icons.Default.KeyboardArrowUp,
@@ -608,7 +628,9 @@ fun AiVisualCueOverlay(
             VisualCueType.TILT_DOWN -> {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.offset(y = 40.dp + offsetAnim.dp)
+                    modifier = Modifier
+                        .offset(y = 40.dp)
+                        .graphicsLayer { translationY = offsetAnim.dp.toPx() }
                 ) {
                     Icon(
                         imageVector = Icons.Default.KeyboardArrowDown,
@@ -630,7 +652,9 @@ fun AiVisualCueOverlay(
             VisualCueType.MOVE_LEFT -> {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.offset(x = (-40).dp + offsetAnim.dp)
+                    modifier = Modifier
+                        .offset(x = (-40).dp)
+                        .graphicsLayer { translationX = offsetAnim.dp.toPx() }
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -652,7 +676,9 @@ fun AiVisualCueOverlay(
             VisualCueType.MOVE_RIGHT -> {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.offset(x = 40.dp + offsetAnim.dp)
+                    modifier = Modifier
+                        .offset(x = 40.dp)
+                        .graphicsLayer { translationX = offsetAnim.dp.toPx() }
                 ) {
                     Text(
                         text = "SPOSTATI A DESTRA",
@@ -1167,8 +1193,7 @@ fun CenterShutterControls(
                     modifier = Modifier
                         .size(76.dp)
                         .clip(CircleShape)
-                        .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                        .border(2.dp, ProMetalRim, CircleShape)
+                        .border(3.dp, Color.White, CircleShape)
                 )
             } else {
                 Box(
@@ -1217,19 +1242,17 @@ fun CenterShutterControls(
                     isQrMode -> Icons.Default.QrCodeScanner
                     else -> Icons.Default.CameraEnhance
                 }
-                val shutterTint = if (isProMode) Color(0xFFF5F1E8) else Color.Black
+                val shutterTint = Color.Black
                 val shutterBg = if (is360Mode && isCapturing360) Color(0xFF34D399) else animatedPhotoShutterBg
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .then(if (is360Mode && isCapturing360) Modifier.pulse(active = true) else Modifier)
-                        .size(56.dp)
+                        .size(if (isProMode) 64.dp else 56.dp)
                         .clip(CircleShape)
                         .then(
                             if (isProMode) {
-                                Modifier
-                                    .background(Brush.verticalGradient(listOf(Color(0xFF3E424B), Color(0xFF1A1C21))))
-                                    .border(1.5.dp, ProBrass, CircleShape)
+                                Modifier.background(Color.White)
                             } else {
                                 Modifier.background(shutterBg)
                             }
@@ -1238,12 +1261,14 @@ fun CenterShutterControls(
                             onPhotoClick()
                         }
                 ) {
-                    Icon(
-                        imageVector = shutterIcon,
-                        contentDescription = "Scatta",
-                        tint = shutterTint,
-                        modifier = Modifier.size(26.dp)
-                    )
+                    if (!isProMode) {
+                        Icon(
+                            imageVector = shutterIcon,
+                            contentDescription = "Scatta",
+                            tint = shutterTint,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1252,18 +1277,18 @@ fun CenterShutterControls(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .height(34.dp)
-                    .width(56.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Brush.verticalGradient(listOf(ProMetalTop, ProMetalBottom)))
-                    .border(1.dp, ProBrass.copy(alpha = 0.78f), RoundedCornerShape(10.dp))
+                    .height(32.dp)
+                    .width(52.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF1F1F1D))
+                    .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
                     .clickable(onClick = onExitProMode)
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Esci da PRO",
-                    tint = Color(0xFFF5F1E8),
-                    modifier = Modifier.size(18.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         } else {

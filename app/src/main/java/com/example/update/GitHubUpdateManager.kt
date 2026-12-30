@@ -150,6 +150,9 @@ object GitHubUpdateManager {
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            val source = Uri.parse(downloadUrl)
+            require(source.scheme == "https" && source.host == "github.com" &&
+                source.path.orEmpty().startsWith("/$GITHUB_OWNER/$GITHUB_REPO/releases/download/")) { "Origine APK non valida" }
             val updatesDir = File(context.cacheDir, "updates").apply {
                 if (!exists()) mkdirs()
             }
@@ -202,6 +205,11 @@ object GitHubUpdateManager {
 
     fun installApk(context: Context, apkFile: File): Boolean {
         if (!apkFile.exists()) return false
+        if (!isTrustedApk(context, apkFile)) {
+            apkFile.delete()
+            android.widget.Toast.makeText(context, "Aggiornamento rifiutato: file non valido", android.widget.Toast.LENGTH_LONG).show()
+            return false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
@@ -228,6 +236,26 @@ object GitHubUpdateManager {
         context.startActivity(installIntent)
         return true
     }
+
+    /** Difesa in piu': stesso pacchetto, stessa firma, versione non piu' vecchia. */
+    @Suppress("DEPRECATION")
+    private fun isTrustedApk(context: Context, file: File): Boolean = runCatching {
+        val pm = context.packageManager
+        fun certs(info: android.content.pm.PackageInfo?): Set<String> {
+            val sigs = if (Build.VERSION.SDK_INT >= 28) info?.signingInfo?.apkContentsSigners else null
+            return (sigs ?: info?.signatures)?.map { it.toCharsString() }?.toSet().orEmpty()
+        }
+        val flags = android.content.pm.PackageManager.GET_SIGNATURES or
+            (if (Build.VERSION.SDK_INT >= 28) android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES else 0)
+        val apk = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+        val mine = pm.getPackageInfo(context.packageName, flags)
+        if (apk.packageName != context.packageName) return false
+        if (androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(apk) <
+            androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(mine)) return false
+        val a = certs(apk)
+        // Alcune versioni Android non leggono la firma dei file: in quel caso la controlla comunque il sistema all'installazione.
+        a.isEmpty() || a == certs(mine)
+    }.getOrDefault(false)
 
     fun openReleasesPage(context: Context, url: String = RELEASES_PAGE_URL) {
         try {

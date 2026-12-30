@@ -53,6 +53,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.ui.theme.ChristmasGold
 import com.example.ui.theme.ChristmasIceWhite
 import com.example.ui.theme.ChristmasPineGreen
@@ -166,8 +169,10 @@ fun RealisticSnowfallOverlay(
     if (!enabled) return
 
     val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val sizeHolder = remember { floatArrayOf(0f, 0f) }
     val tick = remember { mutableLongStateOf(0L) }
+    val windAmpPx = remember(density) { with(density) { 10.dp.toPx() } }
 
     val flakes = remember(flakeCount) {
         val rng = Random(20261208)
@@ -188,37 +193,39 @@ fun RealisticSnowfallOverlay(
         }
     }
 
-    LaunchedEffect(enabled, flakeCount) {
-        var lastNanos = 0L
-        var elapsed = 0f
-        while (isActive) {
-            withFrameNanos { now ->
-                if (lastNanos == 0L) {
-                    lastNanos = now
-                    return@withFrameNanos
-                }
-                val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.04f)
-                lastNanos = now
-                elapsed += dt
-
-                val w = if (sizeHolder[0] > 1f) sizeHolder[0] else 1080f
-                val h = if (sizeHolder[1] > 1f) sizeHolder[1] else 2400f
-                val globalWindX = sin(elapsed * 0.35f) * with(density) { 10.dp.toPx() }
-
-                for (i in flakes.indices) {
-                    val f = flakes[i]
-                    val swayVx = cos(elapsed * f.swayFreq + f.swayPhase) * f.swayAmp * f.swayFreq
-                    f.x += (globalWindX + swayVx) * dt
-                    f.y += f.fallSpeed * dt
-
-                    if (f.x < -f.radius * 2f) f.x = w + f.radius * 2f
-                    if (f.x > w + f.radius * 2f) f.x = -f.radius * 2f
-                    if (f.y > h + f.radius * 3f) {
-                        f.y = -f.radius * 3f
-                        f.x = ((f.x + w * 0.29f * (i % 7 + 1)) % w).let { if (it < 0f) it + w else it }
+    LaunchedEffect(enabled, flakeCount, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var lastNanos = 0L
+            var elapsed = 0f
+            while (isActive) {
+                withFrameNanos { now ->
+                    if (lastNanos == 0L) {
+                        lastNanos = now
+                        return@withFrameNanos
                     }
+                    val dt = ((now - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.04f)
+                    lastNanos = now
+                    elapsed += dt
+
+                    val w = if (sizeHolder[0] > 1f) sizeHolder[0] else 1080f
+                    val h = if (sizeHolder[1] > 1f) sizeHolder[1] else 2400f
+                    val globalWindX = sin(elapsed * 0.35f) * windAmpPx
+
+                    for (i in flakes.indices) {
+                        val f = flakes[i]
+                        val swayVx = cos(elapsed * f.swayFreq + f.swayPhase) * f.swayAmp * f.swayFreq
+                        f.x += (globalWindX + swayVx) * dt
+                        f.y += f.fallSpeed * dt
+
+                        if (f.x < -f.radius * 2f) f.x = w + f.radius * 2f
+                        if (f.x > w + f.radius * 2f) f.x = -f.radius * 2f
+                        if (f.y > h + f.radius * 3f) {
+                            f.y = -f.radius * 3f
+                            f.x = ((f.x + w * 0.29f * (i % 7 + 1)) % w).let { if (it < 0f) it + w else it }
+                        }
+                    }
+                    tick.longValue = now
                 }
-                tick.longValue = now
             }
         }
     }
@@ -234,16 +241,18 @@ fun RealisticSnowfallOverlay(
                 val center = Offset(f.x, f.y)
                 if (f.isSoftFlake) {
                     drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = a),
-                                ChristmasIceWhite.copy(alpha = a * 0.45f),
-                                Color.Transparent
-                            ),
-                            center = center,
-                            radius = f.radius * 1.6f
-                        ),
+                        color = ChristmasIceWhite.copy(alpha = a * 0.22f),
                         radius = f.radius * 1.6f,
+                        center = center
+                    )
+                    drawCircle(
+                        color = ChristmasIceWhite.copy(alpha = a * 0.45f),
+                        radius = f.radius * 1.1f,
+                        center = center
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = a * 0.92f),
+                        radius = f.radius * 0.65f,
                         center = center
                     )
                 } else {

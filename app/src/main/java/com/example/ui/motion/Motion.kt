@@ -506,7 +506,8 @@ fun Modifier.pulse(
     maxScale: Float = 1.07f,
     durationMillis: Int = 850
 ): Modifier = composed {
-    if (!active) {
+    val isStarted = rememberIsLifecycleStarted()
+    if (!active || !isStarted) {
         this
     } else {
         val transition = rememberInfiniteTransition(label = "pulse")
@@ -692,6 +693,7 @@ fun Modifier.staggeredReveal(
  * NON applicarla all'anteprima della fotocamera (PreviewView): usa MotionScrim.
  */
 fun Modifier.animatedBlur(active: Boolean, radius: Dp = 18.dp): Modifier = composed {
+    if (PerfTier.lowEnd) return@composed this
     val r by animateDpAsState(
         targetValue = if (active) radius else 0.dp,
         animationSpec = tween(280),

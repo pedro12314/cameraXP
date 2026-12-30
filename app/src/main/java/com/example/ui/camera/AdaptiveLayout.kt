@@ -70,7 +70,8 @@ data class AdaptiveLayoutSpec(
     val hingeBottomDp: Dp,
     val useTabletopCameraSplit: Boolean,
     val useSideCameraSplit: Boolean,
-    val cameraSideDeckWidthDp: Dp
+    val cameraSideDeckWidthDp: Dp,
+    val useTabletFloatingPod: Boolean = false
 ) {
     val isExpanded: Boolean get() = widthClass == AdaptiveWidthClass.EXPANDED
     val isMediumOrExpanded: Boolean get() = widthClass != AdaptiveWidthClass.COMPACT
@@ -111,6 +112,9 @@ fun computeAdaptiveLayoutSpec(
         hingeLeftDp > 220.dp &&
         (maxWidth - hingeRightDp) > 220.dp
 
+    val isTabletViewport = minOf(maxWidth, maxHeight) >= 580.dp
+    val useTabletFloatingPod = !validTabletopHinge && !validBookHinge && isTabletViewport
+
     val useSideCameraSplit = !validTabletopHinge &&
         (validBookHinge || (isLandscape && maxWidth >= 660.dp))
 
@@ -134,7 +138,8 @@ fun computeAdaptiveLayoutSpec(
         hingeBottomDp = hingeBottomDp,
         useTabletopCameraSplit = validTabletopHinge,
         useSideCameraSplit = useSideCameraSplit,
-        cameraSideDeckWidthDp = cameraSideDeckWidthDp
+        cameraSideDeckWidthDp = cameraSideDeckWidthDp,
+        useTabletFloatingPod = useTabletFloatingPod
     )
 }
 

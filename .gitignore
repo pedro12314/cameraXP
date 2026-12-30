@@ -21,4 +21,5 @@ debug.keystore
 upload.jks
 my-upload-key.jks
 keystore.properties
+app/google-services.json
 

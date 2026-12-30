@@ -46,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import com.example.ui.motion.BouncyIconButton
 import com.example.ui.motion.bounceClick
+import com.example.ui.motion.perfBlur
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -457,7 +458,7 @@ fun MemoryStoryViewer(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxSize()
-                    .blur(48.dp)
+                    .perfBlur(48.dp)
                     .alpha(0.45f)
             )
             Image(

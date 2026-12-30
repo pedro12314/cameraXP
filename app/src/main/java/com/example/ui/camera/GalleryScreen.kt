@@ -190,8 +190,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.example.ui.motion.MotionDialogContent
 import com.example.ui.motion.MotionSpecs
+import com.example.ui.motion.PerfTier
 import com.example.ui.motion.bounceClick
 import com.example.ui.motion.elasticPull
+import com.example.ui.motion.perfBlur
 import com.example.ui.motion.rememberMotionDialogState
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -660,7 +662,13 @@ fun <T : Any> SlideBackHost(
         }
     }
     val current = shown ?: return
-    BoxWithConstraints(modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier
+            .fillMaxSize()
+            .touchProbe("SlideBackHost", Color.Red)
+            .ignoreTouchesWhen(target == null)   // in chiusura: niente doppi tocchi
+            .blockTouchThrough()                 // niente click-through sotto il pannello
+    ) {
         val w = constraints.maxWidth.toFloat()
         // oscuramento della schermata sotto
         Box(
@@ -949,6 +957,8 @@ private fun GlassTabBar(
         ?: (TabW * tab.ordinal)
     val lensX by animateDpAsState(lensTarget, spring(dampingRatio = 0.72f, stiffness = 420f), label = "tabLens")
     val moving = lensX != lensTarget || dragDp != null
+    val useGlass = !PerfTier.lowEnd
+    val labelsBackdrop = rememberLayerBackdrop()
     Box(
         modifier = modifier
             .christmasSnowCap(
@@ -959,7 +969,6 @@ private fun GlassTabBar(
                 contour = ButtonSnowContour.PILL
             )
             .elasticPull()
-            .glassCapsule(backdrop)
             .christmasCandyCaneBorder(
                 enabled = isChristmasTheme,
                 width = 1.8.dp,
@@ -974,19 +983,37 @@ private fun GlassTabBar(
                 onIndex = { onTabNow(values[it]) },
                 onDragDp = { dragDp = it }
             )
-            .padding(6.dp)
     ) {
         Box(
-            Modifier
-                .offset(x = lensX)
-                .size(TabW, TabH)
-                .liquidGlassThumb(pressed = moving, backdrop = backdrop)
-                .border(1.dp, glassRim(), CircleShape)
-        )
-        Row {
-            TabItem(Icons.Default.PhotoLibrary, trans.t("Photos", "Foto"), tab == GalleryTab.PHOTOS, accent) { onTab(GalleryTab.PHOTOS) }
-            TabItem(Icons.Default.PhotoAlbum, trans.t("Albums", "Album"), tab == GalleryTab.ALBUMS, accent) { onTab(GalleryTab.ALBUMS) }
-            TabItem(Icons.Default.Favorite, trans.t("Favorites", "Preferiti"), tab == GalleryTab.FAVORITES, accent) { onTab(GalleryTab.FAVORITES) }
+            modifier = Modifier
+                .then(if (useGlass) Modifier.layerBackdrop(labelsBackdrop) else Modifier)
+                .glassCapsule(backdrop)
+                .padding(6.dp)
+        ) {
+            if (!useGlass) {
+                Box(
+                    Modifier
+                        .graphicsLayer { translationX = lensX.toPx() }
+                        .size(TabW, TabH)
+                        .background(Color.White.copy(alpha = 0.14f), CircleShape)
+                        .border(1.dp, glassRim(), CircleShape)
+                )
+            }
+            Row {
+                TabItem(Icons.Default.PhotoLibrary, trans.t("Photos", "Foto"), tab == GalleryTab.PHOTOS, accent) { onTab(GalleryTab.PHOTOS) }
+                TabItem(Icons.Default.PhotoAlbum, trans.t("Albums", "Album"), tab == GalleryTab.ALBUMS, accent) { onTab(GalleryTab.ALBUMS) }
+                TabItem(Icons.Default.Favorite, trans.t("Favorites", "Preferiti"), tab == GalleryTab.FAVORITES, accent) { onTab(GalleryTab.FAVORITES) }
+            }
+        }
+        if (useGlass) {
+            Box(
+                Modifier
+                    .padding(6.dp)
+                    .graphicsLayer { translationX = lensX.toPx() }
+                    .size(TabW, TabH)
+                    .liquidGlassThumb(pressed = moving, backdrop = labelsBackdrop, shape = CircleShape)
+                    .border(1.dp, glassRim(), CircleShape)
+            )
         }
     }
 }
@@ -1004,10 +1031,12 @@ private fun GlassNavRail(
     modifier: Modifier = Modifier,
     isChristmasTheme: Boolean = false
 ) {
-    val values = GalleryTab.values()
     val lensTarget = RailItemH * tab.ordinal
     val lensY by animateDpAsState(lensTarget, spring(dampingRatio = 0.72f, stiffness = 420f), label = "railLens")
     val moving = lensY != lensTarget
+    val useGlass = !PerfTier.lowEnd
+    val labelsBackdrop = rememberLayerBackdrop()
+    val thumbShape = RoundedCornerShape(24.dp)
     Box(
         modifier = modifier
             .christmasSnowCap(
@@ -1017,51 +1046,68 @@ private fun GlassNavRail(
                 horizontalInset = 14.dp
             )
             .elasticPull()
-            .glassCapsule(backdrop, shape = RoundedCornerShape(32.dp))
             .christmasCandyCaneBorder(
                 enabled = isChristmasTheme,
                 width = 1.8.dp,
                 shape = RoundedCornerShape(32.dp),
                 stripePeriod = 14.dp
             )
-            .padding(6.dp)
     ) {
         Box(
-            Modifier
-                .offset(y = lensY)
-                .size(RailItemW, RailItemH)
-                .liquidGlassThumb(pressed = moving, backdrop = backdrop)
-                .border(1.dp, glassRim(), RoundedCornerShape(24.dp))
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-            val entries = listOf(
-                Triple(GalleryTab.PHOTOS, Icons.Default.PhotoLibrary, trans.t("Photos", "Foto")),
-                Triple(GalleryTab.ALBUMS, Icons.Default.PhotoAlbum, trans.t("Albums", "Album")),
-                Triple(GalleryTab.FAVORITES, Icons.Default.Favorite, trans.t("Favorites", "Preferiti"))
-            )
-            entries.forEach { (itemTab, icon, label) ->
-                val selected = tab == itemTab
-                val color = if (selected) accent else Color.White.copy(alpha = 0.82f)
-                Column(
-                    modifier = Modifier
-                        .width(RailItemW)
-                        .height(RailItemH)
-                        .clip(RoundedCornerShape(24.dp))
-                        .bounceClick { onTab(itemTab) },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(imageVector = icon, contentDescription = label, tint = color, modifier = Modifier.size(22.dp))
-                    Text(
-                        text = label,
-                        color = color,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+            modifier = Modifier
+                .then(if (useGlass) Modifier.layerBackdrop(labelsBackdrop) else Modifier)
+                .glassCapsule(backdrop, shape = RoundedCornerShape(32.dp))
+                .padding(6.dp)
+        ) {
+            if (!useGlass) {
+                Box(
+                    Modifier
+                        .graphicsLayer { translationY = lensY.toPx() }
+                        .size(RailItemW, RailItemH)
+                        .background(Color.White.copy(alpha = 0.14f), thumbShape)
+                        .border(1.dp, glassRim(), thumbShape)
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                val entries = listOf(
+                    Triple(GalleryTab.PHOTOS, Icons.Default.PhotoLibrary, trans.t("Photos", "Foto")),
+                    Triple(GalleryTab.ALBUMS, Icons.Default.PhotoAlbum, trans.t("Albums", "Album")),
+                    Triple(GalleryTab.FAVORITES, Icons.Default.Favorite, trans.t("Favorites", "Preferiti"))
+                )
+                entries.forEach { (itemTab, icon, label) ->
+                    val selected = tab == itemTab
+                    val color = if (selected) accent else Color.White.copy(alpha = 0.82f)
+                    Column(
+                        modifier = Modifier
+                            .width(RailItemW)
+                            .height(RailItemH)
+                            .clip(thumbShape)
+                            .bounceClick { onTab(itemTab) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(imageVector = icon, contentDescription = label, tint = color, modifier = Modifier.size(22.dp))
+                        Text(
+                            text = label,
+                            color = color,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
+        }
+        if (useGlass) {
+            Box(
+                Modifier
+                    .padding(6.dp)
+                    .graphicsLayer { translationY = lensY.toPx() }
+                    .size(RailItemW, RailItemH)
+                    .liquidGlassThumb(pressed = moving, backdrop = labelsBackdrop, shape = thumbShape)
+                    .border(1.dp, glassRim(), thumbShape)
+            )
         }
     }
 }
@@ -1084,10 +1130,26 @@ private fun GlassSegmented(
         ?: (segW * selected)
     val lensX by animateDpAsState(lensTarget, spring(dampingRatio = 0.72f, stiffness = 420f), label = "segLens")
     val moving = lensX != lensTarget || dragDp != null
+    val useGlass = !PerfTier.lowEnd
+    val labelsBackdrop = rememberLayerBackdrop()
+    val segRefractionHeight by animateDpAsState(
+        targetValue = if (moving) 16.dp else 11.dp,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f),
+        label = "seg_refraction_height"
+    )
+    val segRefractionAmount by animateDpAsState(
+        targetValue = if (moving) 24.dp else 16.dp,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f),
+        label = "seg_refraction_amount"
+    )
+    val segTintAlpha by animateFloatAsState(
+        targetValue = if (moving) 0.015f else 0.04f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f),
+        label = "seg_tint_alpha"
+    )
     Box(
         Modifier
             .elasticPull()
-            .glassCapsule(backdrop)
             .glassSliderDrag(
                 count = labels.size,
                 itemW = segW,
@@ -1096,33 +1158,60 @@ private fun GlassSegmented(
                 onIndex = { onSelectNow(it) },
                 onDragDp = { dragDp = it }
             )
-            .padding(4.dp)
     ) {
         Box(
-            Modifier
-                .offset(x = lensX)
-                .size(segW, segH)
-                .liquidGlassThumb(pressed = moving, backdrop = backdrop)
-                .border(1.dp, glassRim(), CircleShape)
-        )
-        Row {
-            labels.forEachIndexed { i, label ->
+            modifier = Modifier
+                .then(if (useGlass) Modifier.layerBackdrop(labelsBackdrop) else Modifier)
+                .glassCapsule(backdrop)
+                .padding(4.dp)
+        ) {
+            if (!useGlass) {
                 Box(
-                    modifier = Modifier
-                        .width(segW)
-                        .height(segH)
-                        .clip(CircleShape)
-                        .bounceClick { onSelect(i) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        color = if (i == selected) Color.White else Color.White.copy(alpha = 0.7f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Modifier
+                        .graphicsLayer { translationX = lensX.toPx() }
+                        .size(segW, segH)
+                        .background(Color.White.copy(alpha = 0.14f), CircleShape)
+                        .border(1.dp, glassRim(), CircleShape)
+                )
+            }
+            Row {
+                labels.forEachIndexed { i, label ->
+                    Box(
+                        modifier = Modifier
+                            .width(segW)
+                            .height(segH)
+                            .clip(CircleShape)
+                            .bounceClick { onSelect(i) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (i == selected) Color.White else Color.White.copy(alpha = 0.7f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
+        }
+        if (useGlass) {
+            Box(
+                Modifier
+                    .padding(4.dp)
+                    .graphicsLayer { translationX = lensX.toPx() }
+                    .size(segW, segH)
+                    .liquidGlass(
+                        shape = CircleShape,
+                        refractionHeight = segRefractionHeight,
+                        refractionAmount = segRefractionAmount,
+                        blurRadius = 0.dp,
+                        tint = Color.White.copy(alpha = segTintAlpha),
+                        hasDepthEffect = true,
+                        chromaticAberration = true,
+                        backdrop = labelsBackdrop
+                    )
+                    .border(1.dp, glassRim(), CircleShape)
+            )
         }
     }
 }
@@ -1252,11 +1341,14 @@ private fun MediaCell(
         if (value == null) value = GalleryThumbs.load(context, m, 360)
     }
     val fade by animateFloatAsState(if (bmp != null) 1f else 0f, tween(220), label = "cellFade")
-    val pad by animateDpAsState(if (selected) 8.dp else 0.dp, tween(150), label = "cellPad")
+    val cellScale by animateFloatAsState(if (selected) 0.86f else 1f, tween(150), label = "cellScale")
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .padding(pad)
+            .graphicsLayer {
+                scaleX = cellScale
+                scaleY = cellScale
+            }
             .clip(RoundedCornerShape(if (selected) 14.dp else 8.dp))
             .background(GalleryCell)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -1747,7 +1839,7 @@ fun GalleryViewer(
                     bitmap = it.asImageBitmap(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().blur(56.dp).alpha(0.5f * (1f - progress))
+                    modifier = Modifier.fillMaxSize().perfBlur(56.dp).alpha(0.5f * (1f - progress))
                 )
             }
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f * (1f - progress))))
@@ -1976,7 +2068,9 @@ fun AppGalleryScreen(
     val smart = remember(all, lib.favorites) { smartAlbums(all, lib, trans) }
     val custom = remember(all, lib.albums) { customAlbums(all, lib) }
     val memories = remember(all, lib.favorites, lib.albums) { buildGalleryMemories(all, lib, trans) }
-    val openDef = openAlbumId?.let { id -> (smart + custom).firstOrNull { it.id == id } }
+    val openDef = remember(openAlbumId, smart, custom) {
+        openAlbumId?.let { id -> (smart + custom).firstOrNull { it.id == id } }
+    }
     val inAlbum = openDef != null
     val photosList = remember(all, filter) {
         when (filter) {
@@ -2551,7 +2645,7 @@ fun PhotoPreviewDialog(
                         bitmap = photo.asImageBitmap(),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().blur(56.dp).alpha(0.5f * (1f - progress))
+                        modifier = Modifier.fillMaxSize().perfBlur(56.dp).alpha(0.5f * (1f - progress))
                     )
                     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f * (1f - progress))))
                     Box(

@@ -1,0 +1,229 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isParticipant(participants) {
+      return signedIn()
+        && participants is list
+        && participants.size() == 2
+        && request.auth.uid in participants;
+    }
+
+    function validUsername(name) {
+      return name is string
+        && name.size() >= 3
+        && name.size() <= 24
+        && name.matches('^[a-z0-9._-]+$');
+    }
+
+    function validUserDoc(uid, data) {
+      return data.uid == uid
+        && validUsername(data.username)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 40
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 140))
+        && (!('avatarEmoji' in data) || (data.avatarEmoji is string && data.avatarEmoji.size() <= 8))
+        && (!('frame' in data) || (data.frame is string && data.frame.size() <= 32))
+        && (!('avatarBase64' in data) || (data.avatarBase64 is string && data.avatarBase64.size() <= 360000))
+        && (!('bannerBase64' in data) || (data.bannerBase64 is string && data.bannerBase64.size() <= 360000))
+        && (!('badge' in data) || (data.badge is string && data.badge.size() <= 24))
+        && (!('followersCount' in data) || (data.followersCount is int && data.followersCount >= 0));
+    }
+
+    function me() { return request.auth.uid; }
+    function chatData(chatId) { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
+    function friends(id) {
+      return exists(/databases/$(database)/documents/friendships/$(id))
+        && get(/databases/$(database)/documents/friendships/$(id)).data.status == 'accepted';
+    }
+    function blockedPair(a, b) {
+      return exists(/databases/$(database)/documents/blocks/$(a + '_' + b))
+        || exists(/databases/$(database)/documents/blocks/$(b + '_' + a));
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && request.auth.uid == uid
+        && validUserDoc(uid, request.resource.data)
+        && request.resource.data.keys().hasOnly(['uid', 'username', 'displayName', 'avatarEmoji', 'avatarColorArgb',
+             'avatarBase64', 'bannerBase64', 'bio', 'frame', 'badge', 'followersCount', 'createdAtMs', 'updatedAtMs'])
+        // niente furto di identita': lo username deve essere quello riservato a questo uid
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+      allow delete: if false;
+    }
+
+    match /usernames/{username} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && validUsername(username)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.username == username;
+      allow update: if signedIn()
+        && validUsername(username)
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.username == username;
+      allow delete: if false;
+    }
+
+    match /friendships/{fid} {
+      allow get: if signedIn() && me() in fid.split('_');
+      allow list: if signedIn() && me() in resource.data.users;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['users', 'requesterUid', 'receiverUid', 'status', 'createdAtMs', 'updatedAtMs'])
+        && request.resource.data.users.size() == 2
+        && request.resource.data.users[0] < request.resource.data.users[1]
+        && fid == request.resource.data.users[0] + '_' + request.resource.data.users[1]
+        && me() in request.resource.data.users
+        && request.resource.data.requesterUid == me()
+        && request.resource.data.receiverUid != me()
+        && request.resource.data.receiverUid in request.resource.data.users
+        && request.resource.data.status == 'pending'
+        && !blockedPair(me(), request.resource.data.receiverUid);
+      // accetta o rifiuta SOLO chi ha ricevuto la richiesta (prima chi la inviava poteva accettarsela da solo)
+      allow update: if signedIn()
+        && me() in resource.data.users
+        && me() != resource.data.requesterUid
+        && request.resource.data.users == resource.data.users
+        && (
+          (resource.data.status == 'pending'
+            && request.resource.data.status in ['accepted', 'declined']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAtMs']))
+          ||
+          (resource.data.status == 'declined' && request.resource.data.status == 'pending'
+            && request.resource.data.requesterUid == me()
+            && request.resource.data.receiverUid == resource.data.requesterUid)
+        );
+      allow delete: if signedIn() && me() in resource.data.users;
+    }
+
+    match /blocks/{bid} {
+      allow get: if signedIn() && bid.split('_')[0] == me();
+      allow list: if signedIn() && resource.data.blockerUid == me();
+      allow create: if signedIn()
+        && request.resource.data.blockerUid == request.auth.uid
+        && request.resource.data.blockedUid is string
+        && request.resource.data.blockedUid != request.auth.uid
+        && bid == request.auth.uid + '_' + request.resource.data.blockedUid;
+      allow update: if false;
+      allow delete: if signedIn() && resource.data.blockerUid == request.auth.uid;
+    }
+
+    match /chats/{chatId} {
+      allow get: if signedIn() && me() in chatId.split('_');
+      allow list: if signedIn() && me() in resource.data.participants;
+      // una chat esiste solo fra due AMICI e il suo id e' la coppia
+      allow create: if isParticipant(request.resource.data.participants)
+        && request.resource.data.participants[0] < request.resource.data.participants[1]
+        && chatId == request.resource.data.participants[0] + '_' + request.resource.data.participants[1]
+        && friends(chatId)
+        && request.resource.data.keys().hasOnly(['participants', 'lastMessage', 'lastMessageType', 'lastSenderUid', 'lastMessageAtMs']);
+      allow update: if isParticipant(resource.data.participants)
+        && friends(chatId)
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['lastMessage', 'lastMessageType', 'lastSenderUid', 'lastMessageAtMs'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['lastSenderUid'])
+             || request.resource.data.lastSenderUid == me())
+        && request.resource.data.get('lastMessage', '') is string
+        && request.resource.data.get('lastMessage', '').size() <= 1000
+        && request.resource.data.get('lastMessageType', 'text') in ['text', 'photo_normal', 'photo_view_once'];
+      allow delete: if false;
+
+      match /messages/{msgId} {
+        allow read: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+
+        allow create: if signedIn()
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
+          && request.resource.data.senderUid == request.auth.uid
+          && friends(chatId)
+          && !blockedPair(chatData(chatId).participants[0], chatData(chatId).participants[1])
+          && request.resource.data.keys().hasOnly(['senderUid', 'type', 'text', 'photoUrl', 'imageBase64',
+               'claimedBy', 'claimedAtMs', 'openedBy', 'createdAtMs'])
+          && request.resource.data.openedBy == []
+          && request.resource.data.createdAtMs is int
+          && request.resource.data.type in ['text', 'photo_normal', 'photo_view_once']
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 1000
+          && (request.resource.data.type != 'text' || request.resource.data.text.size() >= 1)
+          && (!('imageBase64' in request.resource.data)
+            || (request.resource.data.imageBase64 is string && request.resource.data.imageBase64.size() <= 360000))
+          && (request.resource.data.type == 'text'
+            || ('imageBase64' in request.resource.data && request.resource.data.imageBase64.size() >= 1))
+          && (request.resource.data.type != 'text'
+            || !('imageBase64' in request.resource.data)
+            || request.resource.data.imageBase64 == '')
+          && (!('photoUrl' in request.resource.data) || request.resource.data.photoUrl == '')
+          && (!('claimedBy' in request.resource.data) || request.resource.data.claimedBy == '');
+
+        // "1 visual": il destinatario la reclama una volta, poi la svuota. Nient'altro e' modificabile.
+        allow update: if signedIn()
+          && me() in chatData(chatId).participants
+          && resource.data.type == 'photo_view_once'
+          && resource.data.senderUid != me()
+          && (
+            (resource.data.get('claimedBy', '') == ''
+              && !(me() in resource.data.openedBy)
+              && request.resource.data.claimedBy == me()
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedBy', 'claimedAtMs']))
+            ||
+            (resource.data.get('claimedBy', '') == me()
+              && request.resource.data.imageBase64 == ''
+              && request.resource.data.photoUrl == ''
+              && me() in request.resource.data.openedBy
+              && request.resource.data.openedBy.hasAll(resource.data.openedBy)
+              && request.resource.data.openedBy.size() <= 2
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['openedBy', 'imageBase64', 'photoUrl']))
+          );
+
+        allow delete: if false;
+      }
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/usernames/pedrotech33)
+        && get(/databases/$(database)/documents/usernames/pedrotech33).data.uid == request.auth.uid;
+    }
+
+    match /channels/cameraXP_forum {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /channels/cameraXP_forum/members/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == "read_only"
+        && request.resource.data.canLeave == false;
+      allow update, delete: if isAdmin();
+    }
+
+    match /channels/cameraXP_forum/messages/{msgId} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        && request.resource.data.authorUid == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 2000;
+      allow update, delete: if isAdmin();
+    }
+
+    match /meta/app_stats {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /meta/app_config {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+  }
+}
